@@ -47,6 +47,7 @@ if "nav_selected" not in st.session_state:
 
 # A1 セッション状態初期化
 if "a1_presets_open" not in st.session_state: st.session_state.a1_presets_open = True
+if "a1_word_input" not in st.session_state: st.session_state.a1_word_input = "right"
 if "current_label" not in st.session_state: st.session_state.current_label = "お手本: Right (US)"
 if "a1_target_word" not in st.session_state: st.session_state.a1_target_word = "right"
 if "current_audio_bytes" not in st.session_state:
@@ -59,6 +60,7 @@ if "auto_play" not in st.session_state: st.session_state.auto_play = False
 if "b1_presets_open" not in st.session_state: st.session_state.b1_presets_open = True
 if "b1_word_label" not in st.session_state: st.session_state.b1_word_label = "お手本: See (US)"
 if "b1_target_word" not in st.session_state: st.session_state.b1_target_word = "see"
+if "b1_word_input" not in st.session_state: st.session_state.b1_word_input = "see"
 if "b1_word_audio_bytes" not in st.session_state:
     b1_init_w = os.path.join(B1_PRESET_DIR, "see_us.wav")
     st.session_state.b1_word_audio_bytes = open(b1_init_w, "rb").read() if os.path.exists(b1_init_w) else None
@@ -75,6 +77,7 @@ if "b1_twister_auto_play" not in st.session_state: st.session_state.b1_twister_a
 # E2 セッション状態初期化
 if "e2_passages_open" not in st.session_state: st.session_state.e2_passages_open = True
 if "e2_selected_passage" not in st.session_state: st.session_state.e2_selected_passage = "P1_northwind"
+if "e2_text_input_widget" not in st.session_state: st.session_state.e2_text_input_widget = E2_PASSAGE_BENCHMARKS["P1_northwind"]["target_text"]
 if "e2_custom_text" not in st.session_state:
     st.session_state.e2_custom_text = E2_PASSAGE_BENCHMARKS["P1_northwind"]["target_text"]
 if "e2_last_analyzed_text" not in st.session_state:
@@ -263,13 +266,12 @@ if st.session_state.app_mode == "RL":
 
     in_col1, in_col2 = st.columns([1.3, 2.7], vertical_alignment="bottom")
     with in_col1:
-        typed_word = st.text_input(
-            "1. 発音する英単語を入力 (音素境界を自動検出)",
-            value=st.session_state.a1_target_word,
-            placeholder="例: right, light, really, very...",
-            key="a1_word_input"
-        )
-        st.session_state.a1_target_word = typed_word.strip()
+      typed_word = st.text_input(
+          "1. 発音する英単語を入力 (音素境界を自動検出)",
+          placeholder="例: right, light, really, very...",
+          key="a1_word_input"
+      )
+      st.session_state.a1_target_word = typed_word.strip()
 
     has_target_word = bool(st.session_state.a1_target_word)
     with in_col2:
@@ -399,7 +401,6 @@ elif st.session_state.app_mode == "SIBILANT":
         with b1_in1:
             b1_typed = st.text_input(
                 "1. 発音する単語を入力 (see, she, seat, sheet, sip, ship, city...)",
-                value=st.session_state.b1_target_word,
                 placeholder="例: see, she, seat, sheet, city...",
                 key="b1_word_input"
             )
@@ -617,7 +618,6 @@ elif st.session_state.app_mode == "RHYTHM":
     with txt_col1:
         user_target_text = st.text_area(
             "課題テキスト (自由に書き換え可能)", 
-            value=st.session_state.e2_custom_text, 
             height=170, 
             key="e2_text_input_widget"
         )
