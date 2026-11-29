@@ -264,7 +264,7 @@ if st.session_state.app_mode == "RL":
                     preset_clicked = True
                     st.rerun()
 
-    in_col1, in_col2 = st.columns([1.3, 2.7], vertical_alignment="bottom")
+    in_col1, in_col2 = st.columns([1.3, 2.7], vertical_alignment="top")
     with in_col1:
       typed_word = st.text_input(
           "1. 発音する英単語を入力 (音素境界を自動検出)",
@@ -397,7 +397,7 @@ elif st.session_state.app_mode == "SIBILANT":
                         b1_preset_clicked = True
                         st.rerun()
 
-        b1_in1, b1_in2 = st.columns([1.3, 2.7], vertical_alignment="bottom")
+        b1_in1, b1_in2 = st.columns([1.3, 2.7], vertical_alignment="top")
         with b1_in1:
             b1_typed = st.text_input(
                 "1. 発音する単語を入力 (see, she, seat, sheet, sip, ship, city...)",
