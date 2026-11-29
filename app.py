@@ -139,6 +139,15 @@ st.markdown(
         div[data-testid="stElementContainer"]:has(#e2-passage-drawer-handle) {{
             display: none !important;
         }}
+        div[data-testid="stElementContainer"]:has(#a1-presets-collapsed),
+        div[data-testid="stElementContainer"]:has(#a1-presets-collapsed) + div,
+        div[data-testid="stElementContainer"]:has(#b1-presets-collapsed),
+        div[data-testid="stElementContainer"]:has(#b1-presets-collapsed) + div,
+        div[data-testid="stElementContainer"]:has(#b1-presets-collapsed) + div + div,
+        div[data-testid="stElementContainer"]:has(#e2-passages-collapsed),
+        div[data-testid="stElementContainer"]:has(#e2-passages-collapsed) + div {{
+            display: none !important;
+        }}
         div[data-testid="stElementContainer"]:has(#mobile-drawer-handle) + div button {{
             min-height: 36px !important;
             height: 36px !important;
@@ -246,32 +255,34 @@ if st.session_state.app_mode == "RL":
     )
     preset_clicked = False
 
-    if st.session_state.a1_presets_open:
-        cols = st.columns(len(PRESETS))
-        for idx, col in enumerate(cols):
-            p_info = PRESETS[idx]
-            is_active = (st.session_state.current_label == f"お手本: {p_info['label']}")
-            if col.button(p_info["label"], type="primary" if is_active else "secondary", use_container_width=True):
-                fpath = os.path.join(PRESET_DIR, p_info["file"])
-                if os.path.exists(fpath):
-                    with open(fpath, "rb") as f:
-                        st.session_state.current_audio_bytes = f.read()
-                        st.session_state.current_label = f"お手本: {p_info['label']}"
-                        st.session_state.a1_target_word = p_info.get("target_word", "right")
-                        st.session_state["a1_word_input"] = st.session_state.a1_target_word
-                        st.session_state.auto_play = True
-                        st.session_state.a1_presets_open = False
-                    preset_clicked = True
-                    st.rerun()
+    if not st.session_state.a1_presets_open:
+        st.markdown('<span id="a1-presets-collapsed" style="display:none;"></span>', unsafe_allow_html=True)
+
+    cols = st.columns(len(PRESETS))
+    for idx, col in enumerate(cols):
+        p_info = PRESETS[idx]
+        is_active = (st.session_state.current_label == f"お手本: {p_info['label']}")
+        if col.button(p_info["label"], type="primary" if is_active else "secondary", use_container_width=True):
+            fpath = os.path.join(PRESET_DIR, p_info["file"])
+            if os.path.exists(fpath):
+                with open(fpath, "rb") as f:
+                    st.session_state.current_audio_bytes = f.read()
+                    st.session_state.current_label = f"お手本: {p_info['label']}"
+                    st.session_state.a1_target_word = p_info.get("target_word", "right")
+                    st.session_state["a1_word_input"] = st.session_state.a1_target_word
+                    st.session_state.auto_play = True
+                    st.session_state.a1_presets_open = False
+                preset_clicked = True
+                st.rerun()
 
     in_col1, in_col2 = st.columns([1.3, 2.7], vertical_alignment="top")
     with in_col1:
-      typed_word = st.text_input(
-          "1. 発音する英単語を入力 (音素境界を自動検出)",
-          placeholder="例: right, light, really, very...",
-          key="a1_word_input"
-      )
-      st.session_state.a1_target_word = typed_word.strip()
+        typed_word = st.text_input(
+            "1. 発音する英単語を入力 (音素境界を自動検出)",
+            placeholder="例: right, light, really, very...",
+            key="a1_word_input"
+        )
+        st.session_state.a1_target_word = typed_word.strip()
 
     has_target_word = bool(st.session_state.a1_target_word)
     with in_col2:
@@ -363,39 +374,41 @@ elif st.session_state.app_mode == "SIBILANT":
             None,
         )
 
-        if st.session_state.b1_presets_open:
-            cols_r1 = st.columns(len(row1_presets))
-            for idx, col in enumerate(cols_r1):
-                p_info = row1_presets[idx]
-                is_act = (st.session_state.b1_word_label == f"お手本: {p_info['label']}")
-                if col.button(p_info["label"], key=f"b1_r1_{idx}", type="primary" if is_act else "secondary", use_container_width=True):
-                    fpath = os.path.join(B1_PRESET_DIR, p_info["file"])
-                    if os.path.exists(fpath):
-                        with open(fpath, "rb") as f:
-                            st.session_state.b1_word_audio_bytes = f.read()
-                            st.session_state.b1_word_label = f"お手本: {p_info['label']}"
-                            st.session_state.b1_target_word = p_info["target_word"]
-                            st.session_state["b1_word_input"] = p_info["target_word"]
-                            st.session_state.b1_word_auto_play = True
-                            st.session_state.b1_presets_open = False
-                        b1_preset_clicked = True
-                        st.rerun()
+        if not st.session_state.b1_presets_open:
+            st.markdown('<span id="b1-presets-collapsed" style="display:none;"></span>', unsafe_allow_html=True)
 
-            cols_r2 = st.columns([1.2, 1.2, 1.2, 1.2, 4.2])
-            for idx, p_info in enumerate(row2_presets):
-                is_act = (st.session_state.b1_word_label == f"お手本: {p_info['label']}")
-                if cols_r2[idx].button(p_info["label"], key=f"b1_r2_{idx}", type="primary" if is_act else "secondary", use_container_width=True):
-                    fpath = os.path.join(B1_PRESET_DIR, p_info["file"])
-                    if os.path.exists(fpath):
-                        with open(fpath, "rb") as f:
-                            st.session_state.b1_word_audio_bytes = f.read()
-                            st.session_state.b1_word_label = f"お手本: {p_info['label']}"
-                            st.session_state.b1_target_word = p_info["target_word"]
-                            st.session_state["b1_word_input"] = p_info["target_word"]
-                            st.session_state.b1_word_auto_play = True
-                            st.session_state.b1_presets_open = False
-                        b1_preset_clicked = True
-                        st.rerun()
+        cols_r1 = st.columns(len(row1_presets))
+        for idx, col in enumerate(cols_r1):
+            p_info = row1_presets[idx]
+            is_act = (st.session_state.b1_word_label == f"お手本: {p_info['label']}")
+            if col.button(p_info["label"], key=f"b1_r1_{idx}", type="primary" if is_act else "secondary", use_container_width=True):
+                fpath = os.path.join(B1_PRESET_DIR, p_info["file"])
+                if os.path.exists(fpath):
+                    with open(fpath, "rb") as f:
+                        st.session_state.b1_word_audio_bytes = f.read()
+                        st.session_state.b1_word_label = f"お手本: {p_info['label']}"
+                        st.session_state.b1_target_word = p_info["target_word"]
+                        st.session_state["b1_word_input"] = p_info["target_word"]
+                        st.session_state.b1_word_auto_play = True
+                        st.session_state.b1_presets_open = False
+                    b1_preset_clicked = True
+                    st.rerun()
+
+        cols_r2 = st.columns([1.2, 1.2, 1.2, 1.2, 4.2])
+        for idx, p_info in enumerate(row2_presets):
+            is_act = (st.session_state.b1_word_label == f"お手本: {p_info['label']}")
+            if cols_r2[idx].button(p_info["label"], key=f"b1_r2_{idx}", type="primary" if is_act else "secondary", use_container_width=True):
+                fpath = os.path.join(B1_PRESET_DIR, p_info["file"])
+                if os.path.exists(fpath):
+                    with open(fpath, "rb") as f:
+                        st.session_state.b1_word_audio_bytes = f.read()
+                        st.session_state.b1_word_label = f"お手本: {p_info['label']}"
+                        st.session_state.b1_target_word = p_info["target_word"]
+                        st.session_state["b1_word_input"] = p_info["target_word"]
+                        st.session_state.b1_word_auto_play = True
+                        st.session_state.b1_presets_open = False
+                    b1_preset_clicked = True
+                    st.rerun()
 
         b1_in1, b1_in2 = st.columns([1.3, 2.7], vertical_alignment="top")
         with b1_in1:
@@ -599,18 +612,20 @@ elif st.session_state.app_mode == "RHYTHM":
         st.session_state.e2_passages_open = not st.session_state.e2_passages_open
         st.rerun()
 
-    if st.session_state.e2_passages_open:
-        p_col1, p_col2, p_col3, _ = st.columns([1.3, 1.3, 1.3, 2.1])
-        with p_col1:
-            if st.button("P1: 北風と太陽 (113語)", type="primary" if st.session_state.e2_selected_passage == "P1_northwind" else "secondary", use_container_width=True):
-                st.session_state.e2_selected_passage = "P1_northwind"
-                t_txt = E2_PASSAGE_BENCHMARKS["P1_northwind"]["target_text"]
-                st.session_state.e2_custom_text = st.session_state.e2_last_analyzed_text = st.session_state["e2_text_input_widget"] = t_txt
-                st.session_state.e2_eval_history = []
-                st.session_state.e2_passages_open = False
-                st.rerun()
-        with p_col2: st.button("P2: 虹のパッセージ", disabled=True, use_container_width=True)
-        with p_col3: st.button("P3: 祖父のパッセージ", disabled=True, use_container_width=True)
+    if not st.session_state.e2_passages_open:
+        st.markdown('<span id="e2-passages-collapsed" style="display:none;"></span>', unsafe_allow_html=True)
+
+    p_col1, p_col2, p_col3, _ = st.columns([1.3, 1.3, 1.3, 2.1])
+    with p_col1:
+        if st.button("P1: 北風と太陽 (113語)", type="primary" if st.session_state.e2_selected_passage == "P1_northwind" else "secondary", use_container_width=True):
+            st.session_state.e2_selected_passage = "P1_northwind"
+            t_txt = E2_PASSAGE_BENCHMARKS["P1_northwind"]["target_text"]
+            st.session_state.e2_custom_text = st.session_state.e2_last_analyzed_text = st.session_state["e2_text_input_widget"] = t_txt
+            st.session_state.e2_eval_history = []
+            st.session_state.e2_passages_open = False
+            st.rerun()
+    with p_col2: st.button("P2: 虹のパッセージ", disabled=True, use_container_width=True)
+    with p_col3: st.button("P3: 祖父のパッセージ", disabled=True, use_container_width=True)
 
     active_bm = E2_PASSAGE_BENCHMARKS[st.session_state.e2_selected_passage]
 
