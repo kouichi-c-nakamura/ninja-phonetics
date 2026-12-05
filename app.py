@@ -27,6 +27,7 @@ from views_a1 import build_spike2_html
 from views_b1 import build_b1_scope_html
 from views_e2 import build_e2_multiview_canvas_html, build_clickable_word_map_html
 from views_listening import render_ninja_listening
+from views_prosody import render_prosody_curve_lab
 
 st.set_page_config(
     page_title="NinjaPhonetics",
@@ -36,7 +37,7 @@ st.set_page_config(
 )
 st.markdown(APP_CUSTOM_CSS, unsafe_allow_html=True)
 
-VALID_MODES = {"RL", "SIBILANT", "RHYTHM", "LISTENING"}
+VALID_MODES = {"RL", "SIBILANT", "RHYTHM", "LISTENING", "PROSODY"}
 
 if "app_mode" not in st.session_state:
     qp_mode = st.query_params.get("mode", "")
@@ -208,7 +209,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_m1, tab_m2, tab_m3, tab_m4 = st.columns([1.45, 1.55, 1.55, 1.45])
+tab_m1, tab_m2, tab_m3, tab_m4, tab_m5 = st.columns([1.3, 1.4, 1.35, 1.4, 1.35])
 with tab_m1:
     if st.button("A1: 音素ホルマント (R / L)", key="nav_a1", type="primary" if st.session_state.app_mode == "RL" else "secondary", use_container_width=True):
         st.session_state.app_mode = "RL"
@@ -233,6 +234,12 @@ with tab_m4:
         st.session_state.nav_selected = True
         st.query_params["mode"] = "LISTENING"
         st.rerun()
+with tab_m5:
+    if st.button("P1: Prosody Curve", key="nav_p1", type="primary" if st.session_state.app_mode == "PROSODY" else "secondary", use_container_width=True):
+        st.session_state.app_mode = "PROSODY"
+        st.session_state.nav_selected = True
+        st.query_params["mode"] = "PROSODY"
+        st.rerun()        
 st.markdown('<span id="mode-body-anchor" style="display:none;"></span>', unsafe_allow_html=True)
 
 # -------------------------------------------------------------
@@ -592,7 +599,12 @@ elif st.session_state.app_mode == "SIBILANT":
                     )
                 cards_html += "</div>"
                 st.markdown(cards_html, unsafe_allow_html=True)
-
+# -------------------------------------------------------------
+# P1 モード (Prosody Curve Lab)
+# -------------------------------------------------------------
+elif st.session_state.app_mode == "PROSODY":
+    render_prosody_curve_lab()
+    
 # -------------------------------------------------------------
 # E2 モード (長文ベンチマーク専用)
 # -------------------------------------------------------------
@@ -782,7 +794,14 @@ th {{ position: sticky; top: 0; background: #0F172A; color: #94A3B8; font-size: 
         components.html(map_html, height=155, scrolling=False)
 
 # -------------------------------------------------------------
+# P1 モード (Prosody Curve Lab)
+# -------------------------------------------------------------
+elif st.session_state.app_mode == "PROSODY":
+    render_prosody_curve_lab()    
+
+# -------------------------------------------------------------
 # L1 モード (Ninja Listening Trainer - YouTube)
 # -------------------------------------------------------------
 elif st.session_state.app_mode == "LISTENING":
     render_ninja_listening()
+
