@@ -1,4 +1,7 @@
-from datetime import date
+"""
+prosody_tutor_app.py: Local Streamlit App for Intonation / Prosody Coaching
+Run with: streamlit run prosody_tutor_app.py
+"""
 import base64
 import hashlib
 import io
@@ -8,57 +11,11 @@ import wave
 
 from google import genai
 from google.genai import types
+import matplotlib.pyplot as plt
 import numpy as np
 import requests
 import streamlit as st
 import torchaudio
-
-
-GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
-ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
-
-# List rates (USD)
-GEMINI_INPUT_USD_PER_M = 0.30
-GEMINI_OUTPUT_USD_PER_M = 2.50
-ELEVENLABS_USD_PER_1K_CHARS = 0.04
-
-USAGE_LOG_PATH = Path(__file__).resolve().parent / ".api_usage_log.json"
-
-
-def _load_daily_usage() -> dict:
-    today_str = date.today().isoformat()
-    default_entry = {
-        "date": today_str,
-        "gemini_usd": 0.0,
-        "elevenlabs_usd": 0.0,
-        "total_usd": 0.0,
-        "gemini_calls": 0,
-        "elevenlabs_calls": 0,
-    }
-    if USAGE_LOG_PATH.is_file():
-        try:
-            data = json.loads(USAGE_LOG_PATH.read_text(encoding="utf-8"))
-            if data.get("date") == today_str:
-                return {**default_entry, **data}
-        except Exception:
-            pass
-    return default_entry
-
-
-def _record_daily_usage(gemini_usd: float, elevenlabs_usd: float) -> dict:
-    usage = _load_daily_usage()
-    usage["gemini_usd"] = round(usage["gemini_usd"] + gemini_usd, 8)
-    usage["elevenlabs_usd"] = round(usage["elevenlabs_usd"] + elevenlabs_usd, 8)
-    usage["total_usd"] = round(usage["gemini_usd"] + usage["elevenlabs_usd"], 8)
-    if gemini_usd > 0:
-        usage["gemini_calls"] += 1
-    if elevenlabs_usd > 0:
-        usage["elevenlabs_calls"] += 1
-    try:
-        USAGE_LOG_PATH.write_text(json.dumps(usage, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-    return usage
 
 from prosody_curve import (
     align_syllables_mms_fa,
@@ -89,6 +46,12 @@ except ImportError:
     pass
 
 
+# =====================================================================
+# Models & Accent / Voice Catalog
+# =====================================================================
+GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
+ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
+
 VOICE_CATALOG: dict[str, dict[str, str]] = {
     "US (Conversational)": {
         "Roger (US)": "CwhRBWXzGAHq8TQ4Fs17",
@@ -111,7 +74,7 @@ def analyze_prosody_and_ipa(
     accent_label: str,
     user_context: str = "",
     gemini_api_key: str = "",
-) -> tuple[dict, dict]:
+) -> dict:
     api_key = resolve_api_key("GEMINI_API_KEY", gemini_api_key)
     if not api_key:
         raise ValueError("GEMINI_API_KEY が見つかりません（.env / 環境変数 / 入力欄を確認してください）。")
@@ -159,21 +122,7 @@ def analyze_prosody_and_ipa(
             temperature=0.1,
         ),
     )
-
-    um = getattr(resp, "usage_metadata", None)
-    in_tok = int(getattr(um, "prompt_token_count", 0) or 0)
-    out_tok = int(getattr(um, "candidates_token_count", 0) or 0)
-    think_tok = int(getattr(um, "thoughts_token_count", 0) or 0)
-    billable_out = out_tok + think_tok
-    gem_usd = (in_tok / 1_000_000.0) * GEMINI_INPUT_USD_PER_M + (billable_out / 1_000_000.0) * GEMINI_OUTPUT_USD_PER_M
-
-    cost_meta = {
-        "model": GEMINI_MODEL_ID,
-        "input_tokens": in_tok,
-        "output_tokens": billable_out,
-        "usd": gem_usd,
-    }
-    return json.loads(resp.text), cost_meta
+    return json.loads(resp.text)
 
 
 def synthesize_with_voice_id(
@@ -181,7 +130,7 @@ def synthesize_with_voice_id(
     voice_id: str,
     model_id: str = ELEVENLABS_MODEL_ID,
     elevenlabs_api_key: str = "",
-) -> tuple[bytes, dict]:
+) -> bytes:
     api_key = resolve_api_key("ELEVENLABS_API_KEY", elevenlabs_api_key)
     if not api_key:
         raise ValueError("ELEVENLABS_API_KEY が見つかりません。")
@@ -209,15 +158,36 @@ def synthesize_with_voice_id(
         timeout=30,
     )
     r.raise_for_status()
+    return pcm16_to_wav_bytes(r.content, 24000)
 
-    n_chars = len(text)
-    el_usd = (n_chars / 1000.0) * ELEVENLABS_USD_PER_1K_CHARS
-    cost_meta = {
-        "model": model_id,
-        "chars": n_chars,
-        "usd": el_usd,
+
+def uploaded_audio_to_wav_bytes(uploaded_file) -> bytes:
+    raw = uploaded_file.getvalue()
+    if not raw:
+        raise ValueError("アップロードされた音声ファイルが空です。")
+    suffix = Path(uploaded_file.name or "audio.wav").suffix.lower()
+    if suffix == ".wav":
+        try:
+            waveform, sr = wav_bytes_to_tensor(raw)
+            if waveform.shape[0] > 1:
+                waveform = waveform.mean(dim=0, keepdim=True)
+            return tensor_to_wav_bytes(waveform, sr)
+        except Exception:
+            pass
+
+    fmt_map = {
+        ".mp3": "mp3",
+        ".m4a": "m4a",
+        ".mp4": "mp4",
+        ".ogg": "ogg",
+        ".flac": "flac",
+        ".wav": "wav",
     }
-    return pcm16_to_wav_bytes(r.content, 24000), cost_meta
+    kwargs = {"format": fmt_map[suffix]} if suffix in fmt_map else {}
+    waveform, sr = torchaudio.load(io.BytesIO(raw), **kwargs)
+    if waveform.shape[0] > 1:
+        waveform = waveform.mean(dim=0, keepdim=True)
+    return tensor_to_wav_bytes(waveform, sr)
 
 
 def adjust_speed_and_slice_wav(
@@ -245,6 +215,35 @@ def adjust_speed_and_slice_wav(
 def get_wav_duration(wav_bytes: bytes) -> float:
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         return wf.getnframes() / max(wf.getframerate(), 1)
+
+
+def render_simple_soundwave(wav_bytes: bytes, height_px: int = 64) -> None:
+    waveform, sr = wav_bytes_to_tensor(wav_bytes)
+    mono = waveform.mean(dim=0).numpy()
+    dur = len(mono) / max(sr, 1)
+    peak = max(float(np.max(np.abs(mono))), 1e-8)
+    norm_w = mono / peak
+
+    n_bins = min(len(norm_w), 1400)
+    if n_bins > 0:
+        indices = np.linspace(0, len(norm_w) - 1, n_bins, dtype=int)
+        t_axis = indices / max(sr, 1)
+        y_axis = norm_w[indices]
+    else:
+        t_axis = np.array([0.0])
+        y_axis = np.array([0.0])
+
+    fig, ax = plt.subplots(figsize=(12.0, height_px / 72.0), dpi=120)
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#FFFFFF")
+    ax.axhline(0.0, color="#E9ECEF", lw=0.8)
+    ax.plot(t_axis, y_axis, color="#1E8494", lw=0.85, alpha=0.85)
+    ax.set_xlim(0.0, max(dur, 0.1))
+    ax.set_ylim(-1.05, 1.05)
+    ax.axis("off")
+    fig.subplots_adjust(left=0.01, right=0.99, top=0.95, bottom=0.05)
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
 
 
 def refine_word_boundaries_by_energy(
@@ -293,6 +292,34 @@ def refine_word_boundaries_by_energy(
     return refined_lines
 
 
+def regroup_lines_by_max_duration(
+    aligned_lines: list[list[dict]],
+    max_line_sec: float,
+) -> list[list[dict]]:
+    flat_words = [w for line in aligned_lines for w in line if w]
+    if not flat_words:
+        return aligned_lines
+
+    limit = max(0.3, float(max_line_sec))
+    grouped: list[list[dict]] = []
+    current_line: list[dict] = []
+    line_start = float(flat_words[0]["start"])
+
+    for w in flat_words:
+        w_start = float(w["start"])
+        w_end = float(w["end"])
+        if current_line and (w_end - line_start) > limit:
+            grouped.append(current_line)
+            current_line = [w]
+            line_start = w_start
+        else:
+            current_line.append(w)
+
+    if current_line:
+        grouped.append(current_line)
+    return grouped
+
+
 def _svg_escape(s: str) -> str:
     return (
         str(s)
@@ -310,7 +337,7 @@ def build_svg_prosody_html(
     title_text: str = "",
     intent_note: str = "",
     key_ipa: list[dict] | None = None,
-    wave_scale: float = 0.34,
+    wave_scale: float = 0.68,
     x_scale: float = 0.5,
     y_scale: float = 1.0,
     font_px: int = 16,
@@ -319,10 +346,6 @@ def build_svg_prosody_html(
     show_ipa: bool = False,
     standalone_page: bool = False,
 ) -> str:
-    """
-    Builds an interactive SVG + HTML/CSS prosody player.
-    When standalone_page=True, wraps in a self-contained HTML document for student handouts.
-    """
     snapped_lines = refine_word_boundaries_by_energy(aligned_lines, prosody)
     valid_lines = [lw for lw in snapped_lines if lw]
     n_lines = max(1, len(valid_lines))
@@ -334,22 +357,21 @@ def build_svg_prosody_html(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    # Halved base plot width (~50% overall size reduction)
     base_plot_w = 480.0 * float(x_scale)
     left_m = 44.0
     right_m = 16.0
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    y_span = 58.0 * float(y_scale)
+    y_span = 64.0 * float(y_scale)
     text_area_h = (font_px * 0.75 + 14.0) if show_text else 8.0
-    row_h = (y_span + text_area_h + 24.0) if show_curve else (text_area_h + 24.0)
+    row_h = (y_span + text_area_h + 26.0) if show_curve else (text_area_h + 24.0)
     top_pad = 26.0 if (title_text or (intent_note and show_text)) else 10.0
     vb_h = int(round(top_pad + row_h * n_lines + 12.0))
 
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
-    # p_energy = np.asarray(prosody["norm_energy"], dtype=float)  # Kept for variable stroke width if re-enabled
+    # p_energy = np.asarray(prosody["norm_energy"], dtype=float)
     p_voiced = np.asarray(prosody.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
     s_times = np.asarray(prosody["sample_times"], dtype=float)
     s_amps = np.asarray(prosody["norm_samples"], dtype=float)
@@ -402,7 +424,7 @@ def build_svg_prosody_html(
                 f'<text x="{x0 - 4:.1f}" y="{y_floor:.1f}" font-size="6.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
             )
 
-        box_top = (y_floor - y_span - 5.0) if show_curve else (y_text - scaled_font_px - 6.0)
+        box_top = (y_floor - y_span - 6.0) if show_curve else (y_text - scaled_font_px - 6.0)
         box_bot = (y_text + 5.0) if show_text else (y_floor + 5.0)
         focus_intervals: list[tuple[float, float]] = []
 
@@ -448,11 +470,12 @@ def build_svg_prosody_html(
             })
 
         if show_curve:
+            # High-density soundwave modulated around pitch baseline with increased amplitude, width, and opacity
             w_mask = (s_times >= t_start) & (s_times <= t_end)
             if np.sum(w_mask) > 10:
                 wt = s_times[w_mask]
                 wa = s_amps[w_mask]
-                step = max(1, len(wt) // 1000)
+                step = max(1, len(wt) // 2800)
                 wt_s = wt[::step]
                 wa_s = wa[::step]
                 p_at_w = np.interp(wt_s, p_times, p_norm)
@@ -463,15 +486,15 @@ def build_svg_prosody_html(
                     for k in range(len(wx_s))
                 )
                 svg_parts.append(
-                    f'<path d="{d_wave}" fill="none" stroke="#6C757D" stroke-width="0.55" stroke-opacity="0.38"/>'
+                    f'<path d="{d_wave}" fill="none" stroke="#495057" stroke-width="1.35" stroke-opacity="0.68"/>'
                 )
 
+            # Uniform stroke width on F0 pitch curve
             p_mask = (p_times >= t_start) & (p_times <= t_end)
             if np.sum(p_mask) > 2:
                 pt_s = p_times[p_mask]
                 px_s = left_m + (pt_s - t_start) * px_per_sec
                 py_s = y_floor - y_span * p_norm[p_mask]
-                # pe_s = p_energy[p_mask]  # Variable RMS thickness disabled for uniform stroke
                 pv_s = p_voiced[p_mask]
 
                 for k in range(len(pt_s) - 1):
@@ -673,6 +696,11 @@ def main() -> None:
             value="Contrasting what was ordered vs. what was actually requested.",
             key="tutor_ctx",
         )
+        uploaded_audio = st.file_uploader(
+            "既存音声ファイルをドロップ / アップロード（WAV / MP3 / M4A / OGG / FLAC）",
+            type=["wav", "mp3", "m4a", "ogg", "flac"],
+            key="tutor_audio_upload",
+        )
 
     with col_cfg:
         accent_group = st.radio(
@@ -694,18 +722,31 @@ def main() -> None:
             key="tutor_speed",
         )
 
-    if st.button("生成して解析", type="primary", use_container_width=True):
+    b_col1, b_col2 = st.columns(2)
+    gen_clicked = b_col1.button(
+        "生成して解析",
+        type="primary",
+        use_container_width=True,
+        key="btn_generate_analyze",
+    )
+    use_upload_clicked = b_col2.button(
+        "アップロード音声で解析",
+        use_container_width=True,
+        key="btn_analyze_upload",
+    )
+
+    if gen_clicked:
         txt = sample_text.strip()
         if not txt:
             st.warning("例文を入力してください。")
         else:
             vid = voices_in_accent[voice_label]
-            key_hash = hashlib.sha256(f"{txt}|{vid}|{context_hint}".encode()).hexdigest()[:16]
+            key_hash = hashlib.sha256(f"tts|{txt}|{vid}|{context_hint}".encode()).hexdigest()[:16]
             if key_hash not in st.session_state["tutor_cache"]:
                 try:
-                    with st.spinner("Gemini で強勢・IPA を解析中..."):
+                    with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
                         plan = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
-                    with st.spinner("ElevenLabs で音声を生成中..."):
+                    with st.spinner(f"ElevenLabs ({ELEVENLABS_MODEL_ID}) で音声を生成中..."):
                         raw_wav = synthesize_with_voice_id(txt, vid, elevenlabs_api_key=byok_e)
                     st.session_state["tutor_cache"][key_hash] = {
                         "text": txt,
@@ -716,6 +757,34 @@ def main() -> None:
                     }
                 except Exception as err:
                     st.error(f"エラー: {err}")
+                    st.stop()
+            st.session_state["tutor_active_key"] = key_hash
+
+    if use_upload_clicked:
+        txt = sample_text.strip()
+        if not uploaded_audio:
+            st.warning("先に音声ファイルをドロップまたは選択してください。")
+        elif not txt:
+            st.warning("アライメント用の英文テキストを入力してください。")
+        else:
+            up_bytes = uploaded_audio.getvalue()
+            up_hash = hashlib.sha256(up_bytes).hexdigest()[:12]
+            key_hash = hashlib.sha256(f"up|{txt}|{accent_group}|{context_hint}|{up_hash}".encode()).hexdigest()[:16]
+            if key_hash not in st.session_state["tutor_cache"]:
+                try:
+                    with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
+                        plan = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
+                    with st.spinner("アップロード音声を WAV 変換中..."):
+                        raw_wav = uploaded_audio_to_wav_bytes(uploaded_audio)
+                    st.session_state["tutor_cache"][key_hash] = {
+                        "text": txt,
+                        "accent": accent_group,
+                        "voice_label": f"Uploaded ({uploaded_audio.name})",
+                        "plan": plan,
+                        "raw_wav": raw_wav,
+                    }
+                except Exception as err:
+                    st.error(f"アップロード解析エラー: {err}")
                     st.stop()
             st.session_state["tutor_active_key"] = key_hash
 
@@ -731,6 +800,8 @@ def main() -> None:
     st.markdown("**音声全体バー & 練習区間（start 〜 end / 最長30秒）**")
     st.audio(raw_wav, format="audio/wav")
 
+    render_simple_soundwave(raw_wav, height_px=64)
+
     win_start, win_end = st.slider(
         "区間 (秒)",
         min_value=0.0,
@@ -745,7 +816,25 @@ def main() -> None:
 
     window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
 
-    t1, t2, t3, t4, t5, t6 = st.columns([0.75, 0.75, 0.95, 1.15, 1.15, 0.95])
+    dl_col1, dl_col2 = st.columns(2)
+    dl_col1.download_button(
+        label="🔊 全体 WAV をダウンロード",
+        data=raw_wav,
+        file_name=f"prosody_full_{st.session_state['tutor_active_key']}.wav",
+        mime="audio/wav",
+        use_container_width=True,
+        key="btn_dl_full_wav",
+    )
+    dl_col2.download_button(
+        label=f"✂️ 選択区間 WAV をダウンロード ({speed:.1f}x)",
+        data=window_wav,
+        file_name=f"prosody_clip_{st.session_state['tutor_active_key']}_{speed:.1f}x.wav",
+        mime="audio/wav",
+        use_container_width=True,
+        key="btn_dl_clip_wav",
+    )
+
+    t1, t2, t3, t4, t5, t6, t7 = st.columns([0.65, 0.65, 0.85, 1.0, 1.0, 0.85, 1.05])
     show_curve = t1.toggle("Curve", value=True, key="tog_curve")
     show_text = t2.toggle("Text", value=True, key="tog_text")
     show_ipa = t3.toggle("IPA symbols", value=False, key="tog_ipa")
@@ -773,6 +862,14 @@ def main() -> None:
         step=1,
         key="tutor_font_px",
     )
+    max_line_sec = t7.slider(
+        "1行の長さ(秒)",
+        min_value=0.6,
+        max_value=6.0,
+        value=2.0,
+        step=0.1,
+        key="tutor_max_line_sec",
+    )
 
     plan = active["plan"]
     if show_curve or show_text or show_ipa:
@@ -788,15 +885,20 @@ def main() -> None:
                 }
                 st.session_state["tutor_analysis_cache"][analysis_key] = cached_analysis
 
+            regrouped_lines = regroup_lines_by_max_duration(
+                cached_analysis["aligned_lines"],
+                max_line_sec=max_line_sec,
+            )
+
             hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s, {speed:.1f}x)"
             preview_html = build_svg_prosody_html(
                 wav_bytes=window_wav,
-                aligned_lines=cached_analysis["aligned_lines"],
+                aligned_lines=regrouped_lines,
                 prosody=cached_analysis["gated_prosody"],
                 title_text=hdr_title,
                 intent_note=plan.get("intent_note", ""),
                 key_ipa=plan.get("key_ipa", []),
-                wave_scale=0.34,
+                wave_scale=0.68,
                 x_scale=x_scale,
                 y_scale=y_scale,
                 font_px=font_px,
@@ -805,18 +907,18 @@ def main() -> None:
                 show_ipa=show_ipa,
                 standalone_page=False,
             )
-            n_lines = max(1, len(cached_analysis["aligned_lines"]))
-            est_h = int((145 * y_scale if show_curve else 75) * n_lines + (130 if show_ipa else 85))
+            n_lines = max(1, len(regrouped_lines))
+            est_h = int(max(640, (150 * y_scale if show_curve else 90) * n_lines + (140 if show_ipa else 110)))
             st.iframe(preview_html, height=est_h)
 
             handout_html = build_svg_prosody_html(
                 wav_bytes=window_wav,
-                aligned_lines=cached_analysis["aligned_lines"],
+                aligned_lines=regrouped_lines,
                 prosody=cached_analysis["gated_prosody"],
                 title_text=hdr_title,
                 intent_note=plan.get("intent_note", ""),
                 key_ipa=plan.get("key_ipa", []),
-                wave_scale=0.34,
+                wave_scale=0.68,
                 x_scale=x_scale,
                 y_scale=y_scale,
                 font_px=font_px,
@@ -831,77 +933,10 @@ def main() -> None:
                 file_name=f"prosody_handout_{st.session_state['tutor_active_key']}.html",
                 mime="text/html",
                 use_container_width=True,
+                key="btn_dl_handout_html",
             )
         except Exception as err:
             st.error(f"描画エラー: {err}")
-
-    st.session_state.setdefault("last_call_cost", {"gemini_usd": 0.0, "elevenlabs_usd": 0.0, "total_usd": 0.0, "cached": False})
-
-    # Inside the "生成して解析" button handler:
-    if st.button("生成して解析", type="primary", use_container_width=True):
-        txt = sample_text.strip()
-        if not txt:
-            st.warning("例文を入力してください。")
-        else:
-            vid = voices_in_accent[voice_label]
-            key_hash = hashlib.sha256(f"{txt}|{vid}|{context_hint}".encode()).hexdigest()[:16]
-            if key_hash not in st.session_state["tutor_cache"]:
-                try:
-                    with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
-                        plan, gem_cost = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
-                    with st.spinner(f"ElevenLabs ({ELEVENLABS_MODEL_ID}) で音声を生成中..."):
-                        raw_wav, el_cost = synthesize_with_voice_id(txt, vid, elevenlabs_api_key=byok_e)
-                    _record_daily_usage(gem_cost["usd"], el_cost["usd"])
-                    st.session_state["tutor_cache"][key_hash] = {
-                        "text": txt,
-                        "accent": accent_group,
-                        "voice_label": voice_label,
-                        "plan": plan,
-                        "raw_wav": raw_wav,
-                        "gem_cost": gem_cost,
-                        "el_cost": el_cost,
-                    }
-                    st.session_state["last_call_cost"] = {
-                        "gemini_usd": gem_cost["usd"],
-                        "elevenlabs_usd": el_cost["usd"],
-                        "total_usd": gem_cost["usd"] + el_cost["usd"],
-                        "cached": False,
-                    }
-                except Exception as err:
-                    st.error(f"エラー: {err}")
-                    st.stop()
-            else:
-                st.session_state["last_call_cost"] = {
-                    "gemini_usd": 0.0,
-                    "elevenlabs_usd": 0.0,
-                    "total_usd": 0.0,
-                    "cached": True,
-                }
-            st.session_state["tutor_active_key"] = key_hash
-
-    # Cost & model status bar (e.g., right below the button or at the top of the page)
-    daily = _load_daily_usage()
-    last_c = st.session_state["last_call_cost"]
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Models", f"{GEMINI_MODEL_ID}", delta=ELEVENLABS_MODEL_ID, delta_color="off")
-    m2.metric(
-        "This Run Cost",
-        f"${last_c['total_usd']:.5f}",
-        delta="Cached ($0)" if last_c["cached"] else f"G:${last_c['gemini_usd']:.5f} / E:${last_c['elevenlabs_usd']:.5f}",
-        delta_color="off",
-    )
-    m3.metric(
-        f"Today Total ({daily['date']})",
-        f"${daily['total_usd']:.5f}",
-        delta=f"G:${daily['gemini_usd']:.5f} / E:${daily['elevenlabs_usd']:.5f}",
-        delta_color="off",
-    )
-    m4.metric(
-        "Today API Calls",
-        f"{daily['gemini_calls'] + daily['elevenlabs_calls']}",
-        delta=f"Gem:{daily['gemini_calls']} / EL:{daily['elevenlabs_calls']}",
-        delta_color="off",
-    )
 
 
 if __name__ == "__main__":
