@@ -224,7 +224,7 @@ def render_simple_soundwave(wav_bytes: bytes, height_px: int = 64) -> None:
     peak = max(float(np.max(np.abs(mono))), 1e-8)
     norm_w = mono / peak
 
-    n_bins = min(len(norm_w), 1400)
+    n_bins = min(len(norm_w), 2000)
     if n_bins > 0:
         indices = np.linspace(0, len(norm_w) - 1, n_bins, dtype=int)
         t_axis = indices / max(sr, 1)
@@ -237,7 +237,7 @@ def render_simple_soundwave(wav_bytes: bytes, height_px: int = 64) -> None:
     fig.patch.set_facecolor("#FFFFFF")
     ax.set_facecolor("#FFFFFF")
     ax.axhline(0.0, color="#E9ECEF", lw=0.8)
-    ax.plot(t_axis, y_axis, color="#1E8494", lw=0.85, alpha=0.85)
+    ax.plot(t_axis, y_axis, color="#1E8494", lw=0.8, alpha=0.85)
     ax.set_xlim(0.0, max(dur, 0.1))
     ax.set_ylim(-1.05, 1.05)
     ax.axis("off")
@@ -337,10 +337,10 @@ def build_svg_prosody_html(
     title_text: str = "",
     intent_note: str = "",
     key_ipa: list[dict] | None = None,
-    wave_scale: float = 0.68,
-    x_scale: float = 0.5,
+    wave_scale: float = 0.55,
+    x_scale: float = 1.0,
     y_scale: float = 1.0,
-    font_px: int = 16,
+    font_px: int = 26,
     show_curve: bool = True,
     show_text: bool = True,
     show_ipa: bool = False,
@@ -357,17 +357,19 @@ def build_svg_prosody_html(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    base_plot_w = 480.0 * float(x_scale)
-    left_m = 44.0
-    right_m = 16.0
+    # x_scale=1.0 fills the full container width; x_scale > 1.0 scrolls horizontally
+    base_plot_w = 960.0 * float(x_scale)
+    left_m = 68.0
+    right_m = 28.0
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    y_span = 64.0 * float(y_scale)
-    text_area_h = (font_px * 0.75 + 14.0) if show_text else 8.0
-    row_h = (y_span + text_area_h + 26.0) if show_curve else (text_area_h + 24.0)
-    top_pad = 26.0 if (title_text or (intent_note and show_text)) else 10.0
-    vb_h = int(round(top_pad + row_h * n_lines + 12.0))
+    y_span = 110.0 * float(y_scale)
+    # Reserve vertical room for 2 staggered text rows to prevent word collisions
+    text_block_h = (font_px * 2.35 + 16.0) if show_text else 12.0
+    row_h = (y_span + text_block_h + 34.0) if show_curve else (text_block_h + 30.0)
+    top_pad = 44.0 if (title_text or (intent_note and show_text)) else 14.0
+    vb_h = int(round(top_pad + row_h * n_lines + 16.0))
 
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
@@ -384,54 +386,54 @@ def build_svg_prosody_html(
 
     if title_text:
         svg_parts.append(
-            f'<text x="{left_m}" y="11" font-size="8.5" font-weight="600" fill="#495057">{_svg_escape(title_text)}</text>'
+            f'<text x="{left_m}" y="16" font-size="12" font-weight="600" fill="#495057">{_svg_escape(title_text)}</text>'
         )
     if intent_note and show_text:
         svg_parts.append(
-            f'<text x="{left_m}" y="21" font-size="8.0" font-style="italic" fill="#1E8494">Intent: {_svg_escape(intent_note)}</text>'
+            f'<text x="{left_m}" y="32" font-size="11.5" font-style="italic" fill="#1E8494">Intent: {_svg_escape(intent_note)}</text>'
         )
-
-    scaled_font_px = max(8.0, font_px * 0.55)
 
     for l_idx, (line_words, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
         y_base = top_pad + l_idx * row_h
-        y_text = y_base + row_h - 10.0
-        y_floor = (y_text - scaled_font_px - 8.0) if (show_curve and show_text) else (
-            (y_base + y_span + 10.0) if show_curve else (y_base + 24.0)
-        )
+        y_floor = (y_base + y_span + 14.0) if show_curve else (y_base + 18.0)
+        y_text_top_row = y_floor + font_px + 8.0
+        y_text_bot_row = y_text_top_row + font_px * 1.18
 
         def t_to_x(t_val: float, _t0: float = t_start) -> float:
             return left_m + (t_val - _t0) * px_per_sec
 
         x0 = t_to_x(t_start)
         x1 = t_to_x(t_end)
-        badge_y = y_floor - y_span * 0.45
+        badge_y = (y_floor - y_span * 0.45) if show_curve else (y_base + row_h * 0.45)
 
         svg_parts.append(
-            f'<circle cx="15" cy="{badge_y:.1f}" r="7.5" fill="#1E8494"/>'
-            f'<text x="15" y="{badge_y + 0.4:.1f}" font-size="8" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">{l_idx + 1}</text>'
+            f'<circle cx="24" cy="{badge_y:.1f}" r="11" fill="#1E8494"/>'
+            f'<text x="24" y="{badge_y + 0.5:.1f}" font-size="11" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">{l_idx + 1}</text>'
         )
 
         if show_curve:
             y_top = y_floor - y_span
             y_mid = y_floor - y_span * norm_mid
             svg_parts.append(
-                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E9ECEF" stroke-width="0.7" stroke-dasharray="2,2"/>'
-                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#DEE2E6" stroke-width="0.8" stroke-dasharray="3,3"/>'
-                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#DEE2E6" stroke-width="0.9"/>'
-                f'<text x="{x0 - 4:.1f}" y="{y_top:.1f}" font-size="6.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
-                f'<text x="{x0 - 4:.1f}" y="{y_mid:.1f}" font-size="7.0" font-weight="700" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
-                f'<text x="{x0 - 4:.1f}" y="{y_floor:.1f}" font-size="6.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E9ECEF" stroke-width="0.9" stroke-dasharray="2,3"/>'
+                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#DEE2E6" stroke-width="1.0" stroke-dasharray="4,4"/>'
+                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#DEE2E6" stroke-width="1.1"/>'
+                f'<text x="{x0 - 7:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+                f'<text x="{x0 - 7:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+                f'<text x="{x0 - 7:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
             )
 
-        box_top = (y_floor - y_span - 6.0) if show_curve else (y_text - scaled_font_px - 6.0)
-        box_bot = (y_text + 5.0) if show_text else (y_floor + 5.0)
+        box_top = (y_floor - y_span - 8.0) if show_curve else (y_base + 6.0)
+        box_bot = (y_text_bot_row + 8.0) if show_text else (y_floor + 8.0)
         focus_intervals: list[tuple[float, float]] = []
+
+        # Track right edge of each stagger tier (0 = upper row, 1 = lower row) for collision avoidance
+        tier_right_x = [-1e9, -1e9]
 
         for w_i, w_item in enumerate(line_words):
             wx0 = t_to_x(float(w_item["start"]))
             wx1 = t_to_x(float(w_item["end"]))
-            box_w = max(3.0, wx1 - wx0)
+            box_w = max(4.0, wx1 - wx0)
             wx_mid = 0.5 * (wx0 + wx1)
 
             syls = w_item.get("syllables", [])
@@ -445,19 +447,35 @@ def build_svg_prosody_html(
             stroke_c = "#F4A261" if has_nuc else "#CED4DA"
             svg_parts.append(
                 f'<rect class="word-box" data-t0="{float(w_item["start"]):.4f}" '
-                f'x="{wx0:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" height="{max(4.0, box_bot - box_top):.1f}" '
-                f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="0.7" fill-opacity="0.85" style="cursor:pointer;"/>'
+                f'x="{wx0:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" height="{max(6.0, box_bot - box_top):.1f}" '
+                f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="0.9" fill-opacity="0.85" style="cursor:pointer;"/>'
             )
 
             if show_text:
+                w_text = w_item["word"]
                 w_color = "#F26419" if has_nuc else ("#2B2D42" if has_lex else "#6C757D")
                 w_weight = "700" if (has_nuc or has_lex) else "400"
-                w_size = scaled_font_px + (1.2 if has_nuc else 0.0)
+                w_size = float(font_px) + (2.0 if has_nuc else 0.0)
+
+                est_half_w = 0.5 * len(w_text) * (w_size * 0.58) + 5.0
+                left_edge = wx_mid - est_half_w
+                right_edge = wx_mid + est_half_w
+
+                if left_edge > tier_right_x[0]:
+                    chosen_tier = 0
+                elif left_edge > tier_right_x[1]:
+                    chosen_tier = 1
+                else:
+                    chosen_tier = 0 if tier_right_x[0] <= tier_right_x[1] else 1
+
+                tier_right_x[chosen_tier] = right_edge
+                y_word = y_text_top_row if chosen_tier == 0 else y_text_bot_row
+
                 svg_parts.append(
                     f'<text class="word-label" data-t0="{float(w_item["start"]):.4f}" data-t1="{float(w_item["end"]):.4f}" '
-                    f'x="{wx_mid:.1f}" y="{y_text:.1f}" font-size="{w_size:.1f}" font-weight="{w_weight}" '
+                    f'x="{wx_mid:.1f}" y="{y_word:.1f}" font-size="{w_size:.1f}" font-weight="{w_weight}" '
                     f'fill="{w_color}" text-anchor="middle" dominant-baseline="auto" style="cursor:pointer;">'
-                    f'{_svg_escape(w_item["word"])}</text>'
+                    f'{_svg_escape(w_text)}</text>'
                 )
 
             js_words.append({
@@ -470,12 +488,12 @@ def build_svg_prosody_html(
             })
 
         if show_curve:
-            # High-density soundwave modulated around pitch baseline with increased amplitude, width, and opacity
+            # High-resolution soundwave capped safely at 5,000 points with crisp thin stroke
             w_mask = (s_times >= t_start) & (s_times <= t_end)
             if np.sum(w_mask) > 10:
                 wt = s_times[w_mask]
                 wa = s_amps[w_mask]
-                step = max(1, len(wt) // 2800)
+                step = max(1, len(wt) // 5000)
                 wt_s = wt[::step]
                 wa_s = wa[::step]
                 p_at_w = np.interp(wt_s, p_times, p_norm)
@@ -486,7 +504,7 @@ def build_svg_prosody_html(
                     for k in range(len(wx_s))
                 )
                 svg_parts.append(
-                    f'<path d="{d_wave}" fill="none" stroke="#495057" stroke-width="1.35" stroke-opacity="0.68"/>'
+                    f'<path d="{d_wave}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62"/>'
                 )
 
             # Uniform stroke width on F0 pitch curve
@@ -502,8 +520,8 @@ def build_svg_prosody_html(
                     is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
                     col = "#F26419" if is_nuc else "#1E8494"
                     # sw = 1.2 + 6.8 * float(0.5 * (pe_s[k] + pe_s[k + 1]))
-                    sw = 2.0
-                    dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.5"'
+                    sw = 2.2
+                    dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
                     svg_parts.append(
                         f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
                         f'stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round"{dash}/>'
@@ -516,9 +534,9 @@ def build_svg_prosody_html(
             py_s = y_floor - y_span * p_norm[p_mask]
             svg_parts.append(
                 f'<line id="ph_line_{l_idx}" x1="{x0:.1f}" y1="{box_top:.1f}" x2="{x0:.1f}" y2="{box_bot:.1f}" '
-                f'stroke="#D90429" stroke-width="1.0" stroke-opacity="0.55" visibility="hidden"/>'
-                f'<circle id="ph_dot_{l_idx}" cx="{px_s[0]:.1f}" cy="{py_s[0]:.1f}" r="3.8" '
-                f'fill="#D90429" stroke="#FFFFFF" stroke-width="1.2" visibility="hidden"/>'
+                f'stroke="#D90429" stroke-width="1.4" stroke-opacity="0.55" visibility="hidden"/>'
+                f'<circle id="ph_dot_{l_idx}" cx="{px_s[0]:.1f}" cy="{py_s[0]:.1f}" r="5.5" '
+                f'fill="#D90429" stroke="#FFFFFF" stroke-width="1.8" visibility="hidden"/>'
             )
             js_lines.append({
                 "idx": l_idx,
@@ -540,9 +558,11 @@ def build_svg_prosody_html(
         )
         ipa_block = f"<div class='ipa-wrap'><div class='ipa-title'>Key Vocabulary IPA</div><div class='ipa-grid'>{cards}</div></div>"
 
+    # At x_scale=1.0, SVG spans 100% of container width; when zoomed > 1.0, widens smoothly with horizontal scroll
+    svg_css_width = f"{max(20, int(round(float(x_scale) * 100)))}%"
     svg_markup = (
         f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" '
-        f'style="display:block;width:50%;max-width:50%;height:auto;background:#FFFFFF;border-radius:6px;">'
+        f'style="display:block;width:{svg_css_width};min-width:{svg_css_width};height:auto;background:#FFFFFF;border-radius:6px;">'
         + "".join(svg_parts)
         + "</svg>"
     )
@@ -646,13 +666,13 @@ def build_svg_prosody_html(
       body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 6px; background: #f8f9fa; }
       .pt-card { background: #ffffff; border: 1px solid #dee2e6; border-radius: 8px; padding: 10px; }
       .pt-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-      .pt-controls audio { width: 100%; height: 32px; }
+      .pt-controls audio { width: 100%; height: 34px; }
       .pt-svg-stage { width: 100%; overflow-x: auto; }
       .ipa-wrap { margin-top: 8px; }
-      .ipa-title { font-size: 11px; font-weight: 600; color: #495057; margin-bottom: 4px; }
-      .ipa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 6px; }
-      .ipa-card { padding: 5px 8px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 12px; }
-      .ipa-tip { font-size: 11px; color: #495057; margin-top: 2px; }
+      .ipa-title { font-size: 12px; font-weight: 600; color: #495057; margin-bottom: 4px; }
+      .ipa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; }
+      .ipa-card { padding: 6px 8px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 13px; }
+      .ipa-tip { font-size: 12px; color: #495057; margin-top: 2px; }
     </style>
     """
 
@@ -841,8 +861,8 @@ def main() -> None:
     x_scale = t4.slider(
         "横スケール",
         min_value=0.1,
-        max_value=1.0,
-        value=0.5,
+        max_value=3.0,
+        value=1.0,
         step=0.1,
         key="tutor_x_scale",
     )
@@ -856,9 +876,9 @@ def main() -> None:
     )
     font_px = t6.slider(
         "文字サイズ",
-        min_value=12,
-        max_value=28,
-        value=16,
+        min_value=14,
+        max_value=40,
+        value=26,
         step=1,
         key="tutor_font_px",
     )
@@ -898,7 +918,7 @@ def main() -> None:
                 title_text=hdr_title,
                 intent_note=plan.get("intent_note", ""),
                 key_ipa=plan.get("key_ipa", []),
-                wave_scale=0.68,
+                wave_scale=0.55,
                 x_scale=x_scale,
                 y_scale=y_scale,
                 font_px=font_px,
@@ -908,7 +928,7 @@ def main() -> None:
                 standalone_page=False,
             )
             n_lines = max(1, len(regrouped_lines))
-            est_h = int(max(640, (150 * y_scale if show_curve else 90) * n_lines + (140 if show_ipa else 110)))
+            est_h = int(max(640, (220 * y_scale if show_curve else 130) * n_lines + (150 if show_ipa else 110)))
             st.iframe(preview_html, height=est_h)
 
             handout_html = build_svg_prosody_html(
@@ -918,7 +938,7 @@ def main() -> None:
                 title_text=hdr_title,
                 intent_note=plan.get("intent_note", ""),
                 key_ipa=plan.get("key_ipa", []),
-                wave_scale=0.68,
+                wave_scale=0.55,
                 x_scale=x_scale,
                 y_scale=y_scale,
                 font_px=font_px,
