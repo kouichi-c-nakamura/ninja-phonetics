@@ -1,3 +1,4 @@
+from datetime import date
 import base64
 import hashlib
 import io
@@ -11,6 +12,53 @@ import numpy as np
 import requests
 import streamlit as st
 import torchaudio
+
+
+GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
+ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
+
+# List rates (USD)
+GEMINI_INPUT_USD_PER_M = 0.30
+GEMINI_OUTPUT_USD_PER_M = 2.50
+ELEVENLABS_USD_PER_1K_CHARS = 0.04
+
+USAGE_LOG_PATH = Path(__file__).resolve().parent / ".api_usage_log.json"
+
+
+def _load_daily_usage() -> dict:
+    today_str = date.today().isoformat()
+    default_entry = {
+        "date": today_str,
+        "gemini_usd": 0.0,
+        "elevenlabs_usd": 0.0,
+        "total_usd": 0.0,
+        "gemini_calls": 0,
+        "elevenlabs_calls": 0,
+    }
+    if USAGE_LOG_PATH.is_file():
+        try:
+            data = json.loads(USAGE_LOG_PATH.read_text(encoding="utf-8"))
+            if data.get("date") == today_str:
+                return {**default_entry, **data}
+        except Exception:
+            pass
+    return default_entry
+
+
+def _record_daily_usage(gemini_usd: float, elevenlabs_usd: float) -> dict:
+    usage = _load_daily_usage()
+    usage["gemini_usd"] = round(usage["gemini_usd"] + gemini_usd, 8)
+    usage["elevenlabs_usd"] = round(usage["elevenlabs_usd"] + elevenlabs_usd, 8)
+    usage["total_usd"] = round(usage["gemini_usd"] + usage["elevenlabs_usd"], 8)
+    if gemini_usd > 0:
+        usage["gemini_calls"] += 1
+    if elevenlabs_usd > 0:
+        usage["elevenlabs_calls"] += 1
+    try:
+        USAGE_LOG_PATH.write_text(json.dumps(usage, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return usage
 
 from prosody_curve import (
     align_syllables_mms_fa,
@@ -63,7 +111,7 @@ def analyze_prosody_and_ipa(
     accent_label: str,
     user_context: str = "",
     gemini_api_key: str = "",
-) -> dict:
+) -> tuple[dict, dict]:
     api_key = resolve_api_key("GEMINI_API_KEY", gemini_api_key)
     if not api_key:
         raise ValueError("GEMINI_API_KEY が見つかりません（.env / 環境変数 / 入力欄を確認してください）。")
@@ -104,22 +152,36 @@ def analyze_prosody_and_ipa(
     }}
     """
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=GEMINI_MODEL_ID,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.1,
         ),
     )
-    return json.loads(resp.text)
+
+    um = getattr(resp, "usage_metadata", None)
+    in_tok = int(getattr(um, "prompt_token_count", 0) or 0)
+    out_tok = int(getattr(um, "candidates_token_count", 0) or 0)
+    think_tok = int(getattr(um, "thoughts_token_count", 0) or 0)
+    billable_out = out_tok + think_tok
+    gem_usd = (in_tok / 1_000_000.0) * GEMINI_INPUT_USD_PER_M + (billable_out / 1_000_000.0) * GEMINI_OUTPUT_USD_PER_M
+
+    cost_meta = {
+        "model": GEMINI_MODEL_ID,
+        "input_tokens": in_tok,
+        "output_tokens": billable_out,
+        "usd": gem_usd,
+    }
+    return json.loads(resp.text), cost_meta
 
 
 def synthesize_with_voice_id(
     text: str,
     voice_id: str,
-    model_id: str = "eleven_turbo_v2_5",
+    model_id: str = ELEVENLABS_MODEL_ID,
     elevenlabs_api_key: str = "",
-) -> bytes:
+) -> tuple[bytes, dict]:
     api_key = resolve_api_key("ELEVENLABS_API_KEY", elevenlabs_api_key)
     if not api_key:
         raise ValueError("ELEVENLABS_API_KEY が見つかりません。")
@@ -147,7 +209,15 @@ def synthesize_with_voice_id(
         timeout=30,
     )
     r.raise_for_status()
-    return pcm16_to_wav_bytes(r.content, 24000)
+
+    n_chars = len(text)
+    el_usd = (n_chars / 1000.0) * ELEVENLABS_USD_PER_1K_CHARS
+    cost_meta = {
+        "model": model_id,
+        "chars": n_chars,
+        "usd": el_usd,
+    }
+    return pcm16_to_wav_bytes(r.content, 24000), cost_meta
 
 
 def adjust_speed_and_slice_wav(
@@ -242,6 +312,7 @@ def build_svg_prosody_html(
     key_ipa: list[dict] | None = None,
     wave_scale: float = 0.34,
     x_scale: float = 0.5,
+    y_scale: float = 1.0,
     font_px: int = 16,
     show_curve: bool = True,
     show_text: bool = True,
@@ -263,19 +334,22 @@ def build_svg_prosody_html(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    base_plot_w = 960.0 * float(x_scale)
-    left_m = 72.0
-    right_m = 28.0
+    # Halved base plot width (~50% overall size reduction)
+    base_plot_w = 480.0 * float(x_scale)
+    left_m = 44.0
+    right_m = 16.0
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    row_h = 225.0 if show_curve else 92.0
-    top_pad = 44.0 if (title_text or (intent_note and show_text)) else 16.0
-    vb_h = int(round(top_pad + row_h * n_lines + 18.0))
+    y_span = 58.0 * float(y_scale)
+    text_area_h = (font_px * 0.75 + 14.0) if show_text else 8.0
+    row_h = (y_span + text_area_h + 24.0) if show_curve else (text_area_h + 24.0)
+    top_pad = 26.0 if (title_text or (intent_note and show_text)) else 10.0
+    vb_h = int(round(top_pad + row_h * n_lines + 12.0))
 
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
-    p_energy = np.asarray(prosody["norm_energy"], dtype=float)
+    # p_energy = np.asarray(prosody["norm_energy"], dtype=float)  # Kept for variable stroke width if re-enabled
     p_voiced = np.asarray(prosody.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
     s_times = np.asarray(prosody["sample_times"], dtype=float)
     s_amps = np.asarray(prosody["norm_samples"], dtype=float)
@@ -288,18 +362,21 @@ def build_svg_prosody_html(
 
     if title_text:
         svg_parts.append(
-            f'<text x="{left_m}" y="16" font-size="12" font-weight="600" fill="#495057">{_svg_escape(title_text)}</text>'
+            f'<text x="{left_m}" y="11" font-size="8.5" font-weight="600" fill="#495057">{_svg_escape(title_text)}</text>'
         )
     if intent_note and show_text:
         svg_parts.append(
-            f'<text x="{left_m}" y="32" font-size="11.5" font-style="italic" fill="#1E8494">Intent: {_svg_escape(intent_note)}</text>'
+            f'<text x="{left_m}" y="21" font-size="8.0" font-style="italic" fill="#1E8494">Intent: {_svg_escape(intent_note)}</text>'
         )
+
+    scaled_font_px = max(8.0, font_px * 0.55)
 
     for l_idx, (line_words, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
         y_base = top_pad + l_idx * row_h
-        y_text = y_base + row_h - 24.0
-        y_floor = y_text - 24.0 if show_curve else (y_base + 42.0)
-        y_span = 112.0
+        y_text = y_base + row_h - 10.0
+        y_floor = (y_text - scaled_font_px - 8.0) if (show_curve and show_text) else (
+            (y_base + y_span + 10.0) if show_curve else (y_base + 24.0)
+        )
 
         def t_to_x(t_val: float, _t0: float = t_start) -> float:
             return left_m + (t_val - _t0) * px_per_sec
@@ -309,30 +386,30 @@ def build_svg_prosody_html(
         badge_y = y_floor - y_span * 0.45
 
         svg_parts.append(
-            f'<circle cx="26" cy="{badge_y:.1f}" r="11" fill="#1E8494"/>'
-            f'<text x="26" y="{badge_y + 0.5:.1f}" font-size="11" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">{l_idx + 1}</text>'
+            f'<circle cx="15" cy="{badge_y:.1f}" r="7.5" fill="#1E8494"/>'
+            f'<text x="15" y="{badge_y + 0.4:.1f}" font-size="8" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">{l_idx + 1}</text>'
         )
 
         if show_curve:
             y_top = y_floor - y_span
             y_mid = y_floor - y_span * norm_mid
             svg_parts.append(
-                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E9ECEF" stroke-width="1" stroke-dasharray="2,3"/>'
-                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#DEE2E6" stroke-width="1" stroke-dasharray="4,4"/>'
-                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#DEE2E6" stroke-width="1.2"/>'
-                f'<text x="{x0 - 8:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
-                f'<text x="{x0 - 8:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
-                f'<text x="{x0 - 8:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E9ECEF" stroke-width="0.7" stroke-dasharray="2,2"/>'
+                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#DEE2E6" stroke-width="0.8" stroke-dasharray="3,3"/>'
+                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#DEE2E6" stroke-width="0.9"/>'
+                f'<text x="{x0 - 4:.1f}" y="{y_top:.1f}" font-size="6.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+                f'<text x="{x0 - 4:.1f}" y="{y_mid:.1f}" font-size="7.0" font-weight="700" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+                f'<text x="{x0 - 4:.1f}" y="{y_floor:.1f}" font-size="6.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
             )
 
-        box_top = y_floor - y_span - 10.0
-        box_bot = y_text + 12.0 if show_text else (y_floor + 12.0)
+        box_top = (y_floor - y_span - 5.0) if show_curve else (y_text - scaled_font_px - 6.0)
+        box_bot = (y_text + 5.0) if show_text else (y_floor + 5.0)
         focus_intervals: list[tuple[float, float]] = []
 
         for w_i, w_item in enumerate(line_words):
             wx0 = t_to_x(float(w_item["start"]))
             wx1 = t_to_x(float(w_item["end"]))
-            box_w = max(4.0, wx1 - wx0)
+            box_w = max(3.0, wx1 - wx0)
             wx_mid = 0.5 * (wx0 + wx1)
 
             syls = w_item.get("syllables", [])
@@ -346,17 +423,17 @@ def build_svg_prosody_html(
             stroke_c = "#F4A261" if has_nuc else "#CED4DA"
             svg_parts.append(
                 f'<rect class="word-box" data-t0="{float(w_item["start"]):.4f}" '
-                f'x="{wx0:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" height="{box_bot - box_top:.1f}" '
-                f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="1" fill-opacity="0.85" style="cursor:pointer;"/>'
+                f'x="{wx0:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" height="{max(4.0, box_bot - box_top):.1f}" '
+                f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="0.7" fill-opacity="0.85" style="cursor:pointer;"/>'
             )
 
             if show_text:
                 w_color = "#F26419" if has_nuc else ("#2B2D42" if has_lex else "#6C757D")
                 w_weight = "700" if (has_nuc or has_lex) else "400"
-                w_size = font_px + (2 if has_nuc else 0)
+                w_size = scaled_font_px + (1.2 if has_nuc else 0.0)
                 svg_parts.append(
                     f'<text class="word-label" data-t0="{float(w_item["start"]):.4f}" data-t1="{float(w_item["end"]):.4f}" '
-                    f'x="{wx_mid:.1f}" y="{y_text:.1f}" font-size="{w_size}" font-weight="{w_weight}" '
+                    f'x="{wx_mid:.1f}" y="{y_text:.1f}" font-size="{w_size:.1f}" font-weight="{w_weight}" '
                     f'fill="{w_color}" text-anchor="middle" dominant-baseline="auto" style="cursor:pointer;">'
                     f'{_svg_escape(w_item["word"])}</text>'
                 )
@@ -371,12 +448,11 @@ def build_svg_prosody_html(
             })
 
         if show_curve:
-            # Background soundwave modulated around pitch baseline: y(t) = pitch(t) - k * wave(t)
             w_mask = (s_times >= t_start) & (s_times <= t_end)
             if np.sum(w_mask) > 10:
                 wt = s_times[w_mask]
                 wa = s_amps[w_mask]
-                step = max(1, len(wt) // 1200)
+                step = max(1, len(wt) // 1000)
                 wt_s = wt[::step]
                 wa_s = wa[::step]
                 p_at_w = np.interp(wt_s, p_times, p_norm)
@@ -387,30 +463,29 @@ def build_svg_prosody_html(
                     for k in range(len(wx_s))
                 )
                 svg_parts.append(
-                    f'<path d="{d_wave}" fill="none" stroke="#6C757D" stroke-width="0.8" stroke-opacity="0.38"/>'
+                    f'<path d="{d_wave}" fill="none" stroke="#6C757D" stroke-width="0.55" stroke-opacity="0.38"/>'
                 )
 
-            # Foreground F0 pitch curve with RMS thickness & nuclear orange highlight
             p_mask = (p_times >= t_start) & (p_times <= t_end)
             if np.sum(p_mask) > 2:
                 pt_s = p_times[p_mask]
                 px_s = left_m + (pt_s - t_start) * px_per_sec
                 py_s = y_floor - y_span * p_norm[p_mask]
-                pe_s = p_energy[p_mask]
+                # pe_s = p_energy[p_mask]  # Variable RMS thickness disabled for uniform stroke
                 pv_s = p_voiced[p_mask]
 
                 for k in range(len(pt_s) - 1):
                     tm = 0.5 * (pt_s[k] + pt_s[k + 1])
                     is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
                     col = "#F26419" if is_nuc else "#1E8494"
-                    sw = 1.2 + 6.8 * float(0.5 * (pe_s[k] + pe_s[k + 1]))
-                    dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
+                    # sw = 1.2 + 6.8 * float(0.5 * (pe_s[k] + pe_s[k + 1]))
+                    sw = 2.0
+                    dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.5"'
                     svg_parts.append(
                         f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
                         f'stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round"{dash}/>'
                     )
 
-        # Playhead line + moving dot on F0 curve for this line
         p_mask = (p_times >= t_start) & (p_times <= t_end)
         if np.sum(p_mask) > 1:
             pt_s = p_times[p_mask]
@@ -418,9 +493,9 @@ def build_svg_prosody_html(
             py_s = y_floor - y_span * p_norm[p_mask]
             svg_parts.append(
                 f'<line id="ph_line_{l_idx}" x1="{x0:.1f}" y1="{box_top:.1f}" x2="{x0:.1f}" y2="{box_bot:.1f}" '
-                f'stroke="#D90429" stroke-width="1.5" stroke-opacity="0.55" visibility="hidden"/>'
-                f'<circle id="ph_dot_{l_idx}" cx="{px_s[0]:.1f}" cy="{py_s[0]:.1f}" r="6" '
-                f'fill="#D90429" stroke="#FFFFFF" stroke-width="2" visibility="hidden"/>'
+                f'stroke="#D90429" stroke-width="1.0" stroke-opacity="0.55" visibility="hidden"/>'
+                f'<circle id="ph_dot_{l_idx}" cx="{px_s[0]:.1f}" cy="{py_s[0]:.1f}" r="3.8" '
+                f'fill="#D90429" stroke="#FFFFFF" stroke-width="1.2" visibility="hidden"/>'
             )
             js_lines.append({
                 "idx": l_idx,
@@ -443,8 +518,8 @@ def build_svg_prosody_html(
         ipa_block = f"<div class='ipa-wrap'><div class='ipa-title'>Key Vocabulary IPA</div><div class='ipa-grid'>{cards}</div></div>"
 
     svg_markup = (
-        f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" width="100%" '
-        f'style="display:block;max-width:100%;height:auto;background:#FFFFFF;border-radius:6px;">'
+        f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" '
+        f'style="display:block;width:50%;max-width:50%;height:auto;background:#FFFFFF;border-radius:6px;">'
         + "".join(svg_parts)
         + "</svg>"
     )
@@ -545,16 +620,16 @@ def build_svg_prosody_html(
 
     style_css = """
     <style>
-      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 8px; background: #f8f9fa; }
-      .pt-card { background: #ffffff; border: 1px solid #dee2e6; border-radius: 10px; padding: 12px; }
-      .pt-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
-      .pt-controls audio { width: 100%; height: 36px; }
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 6px; background: #f8f9fa; }
+      .pt-card { background: #ffffff; border: 1px solid #dee2e6; border-radius: 8px; padding: 10px; }
+      .pt-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+      .pt-controls audio { width: 100%; height: 32px; }
       .pt-svg-stage { width: 100%; overflow-x: auto; }
-      .ipa-wrap { margin-top: 10px; }
-      .ipa-title { font-size: 12px; font-weight: 600; color: #495057; margin-bottom: 6px; }
-      .ipa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
-      .ipa-card { padding: 6px 10px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 13px; }
-      .ipa-tip { font-size: 12px; color: #495057; margin-top: 2px; }
+      .ipa-wrap { margin-top: 8px; }
+      .ipa-title { font-size: 11px; font-weight: 600; color: #495057; margin-bottom: 4px; }
+      .ipa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 6px; }
+      .ipa-card { padding: 5px 8px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 12px; }
+      .ipa-tip { font-size: 11px; color: #495057; margin-top: 2px; }
     </style>
     """
 
@@ -670,7 +745,7 @@ def main() -> None:
 
     window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
 
-    t1, t2, t3, t4, t5 = st.columns([0.8, 0.8, 1.0, 1.4, 1.0])
+    t1, t2, t3, t4, t5, t6 = st.columns([0.75, 0.75, 0.95, 1.15, 1.15, 0.95])
     show_curve = t1.toggle("Curve", value=True, key="tog_curve")
     show_text = t2.toggle("Text", value=True, key="tog_text")
     show_ipa = t3.toggle("IPA symbols", value=False, key="tog_ipa")
@@ -682,7 +757,15 @@ def main() -> None:
         step=0.1,
         key="tutor_x_scale",
     )
-    font_px = t5.slider(
+    y_scale = t5.slider(
+        "縦スケール",
+        min_value=0.5,
+        max_value=2.0,
+        value=1.0,
+        step=0.1,
+        key="tutor_y_scale",
+    )
+    font_px = t6.slider(
         "文字サイズ",
         min_value=12,
         max_value=28,
@@ -715,6 +798,7 @@ def main() -> None:
                 key_ipa=plan.get("key_ipa", []),
                 wave_scale=0.34,
                 x_scale=x_scale,
+                y_scale=y_scale,
                 font_px=font_px,
                 show_curve=show_curve,
                 show_text=show_text,
@@ -722,7 +806,7 @@ def main() -> None:
                 standalone_page=False,
             )
             n_lines = max(1, len(cached_analysis["aligned_lines"]))
-            est_h = int((240 if show_curve else 110) * n_lines + (150 if show_ipa else 90))
+            est_h = int((145 * y_scale if show_curve else 75) * n_lines + (130 if show_ipa else 85))
             st.iframe(preview_html, height=est_h)
 
             handout_html = build_svg_prosody_html(
@@ -734,6 +818,7 @@ def main() -> None:
                 key_ipa=plan.get("key_ipa", []),
                 wave_scale=0.34,
                 x_scale=x_scale,
+                y_scale=y_scale,
                 font_px=font_px,
                 show_curve=show_curve,
                 show_text=show_text,
@@ -749,6 +834,74 @@ def main() -> None:
             )
         except Exception as err:
             st.error(f"描画エラー: {err}")
+
+    st.session_state.setdefault("last_call_cost", {"gemini_usd": 0.0, "elevenlabs_usd": 0.0, "total_usd": 0.0, "cached": False})
+
+    # Inside the "生成して解析" button handler:
+    if st.button("生成して解析", type="primary", use_container_width=True):
+        txt = sample_text.strip()
+        if not txt:
+            st.warning("例文を入力してください。")
+        else:
+            vid = voices_in_accent[voice_label]
+            key_hash = hashlib.sha256(f"{txt}|{vid}|{context_hint}".encode()).hexdigest()[:16]
+            if key_hash not in st.session_state["tutor_cache"]:
+                try:
+                    with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
+                        plan, gem_cost = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
+                    with st.spinner(f"ElevenLabs ({ELEVENLABS_MODEL_ID}) で音声を生成中..."):
+                        raw_wav, el_cost = synthesize_with_voice_id(txt, vid, elevenlabs_api_key=byok_e)
+                    _record_daily_usage(gem_cost["usd"], el_cost["usd"])
+                    st.session_state["tutor_cache"][key_hash] = {
+                        "text": txt,
+                        "accent": accent_group,
+                        "voice_label": voice_label,
+                        "plan": plan,
+                        "raw_wav": raw_wav,
+                        "gem_cost": gem_cost,
+                        "el_cost": el_cost,
+                    }
+                    st.session_state["last_call_cost"] = {
+                        "gemini_usd": gem_cost["usd"],
+                        "elevenlabs_usd": el_cost["usd"],
+                        "total_usd": gem_cost["usd"] + el_cost["usd"],
+                        "cached": False,
+                    }
+                except Exception as err:
+                    st.error(f"エラー: {err}")
+                    st.stop()
+            else:
+                st.session_state["last_call_cost"] = {
+                    "gemini_usd": 0.0,
+                    "elevenlabs_usd": 0.0,
+                    "total_usd": 0.0,
+                    "cached": True,
+                }
+            st.session_state["tutor_active_key"] = key_hash
+
+    # Cost & model status bar (e.g., right below the button or at the top of the page)
+    daily = _load_daily_usage()
+    last_c = st.session_state["last_call_cost"]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Models", f"{GEMINI_MODEL_ID}", delta=ELEVENLABS_MODEL_ID, delta_color="off")
+    m2.metric(
+        "This Run Cost",
+        f"${last_c['total_usd']:.5f}",
+        delta="Cached ($0)" if last_c["cached"] else f"G:${last_c['gemini_usd']:.5f} / E:${last_c['elevenlabs_usd']:.5f}",
+        delta_color="off",
+    )
+    m3.metric(
+        f"Today Total ({daily['date']})",
+        f"${daily['total_usd']:.5f}",
+        delta=f"G:${daily['gemini_usd']:.5f} / E:${daily['elevenlabs_usd']:.5f}",
+        delta_color="off",
+    )
+    m4.metric(
+        "Today API Calls",
+        f"{daily['gemini_calls'] + daily['elevenlabs_calls']}",
+        delta=f"Gem:{daily['gemini_calls']} / EL:{daily['elevenlabs_calls']}",
+        delta_color="off",
+    )
 
 
 if __name__ == "__main__":
