@@ -582,3 +582,118 @@ def build_prosody_scope_figure(
 
     fig.tight_layout()
     return fig
+
+
+def extract_radical_prosody_gated_bytes(
+    wav_bytes: bytes,
+    f0_min: float = 55.0,
+    f0_max: float = 360.0,
+) -> dict:
+    """
+    Energy-gated F0 extraction:
+    - Requires both Praat voicing correlation AND minimum RMS energy threshold
+      so silent stop closures never produce false pitch spikes.
+    - Distinguishes true voiced frames ('voiced_mask') for dashed bridging.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(wav_bytes)
+        tmp_path = tmp.name
+
+    try:
+        snd = parselmouth.Sound(tmp_path)
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    sr = snd.sampling_frequency
+    samples = snd.values[0]
+    duration = snd.get_total_duration()
+    sample_times = np.arange(len(samples)) / sr
+
+    peak_amp = np.max(np.abs(samples)) + 1e-8
+    norm_samples = samples / peak_amp
+
+    dt = 0.0025
+    times = np.arange(0, duration, dt)
+
+    d1 = np.append(samples[0], samples[1:] - 0.97 * samples[:-1])
+    high_freq = np.append(d1[0], d1[1:] - 0.90 * d1[:-1])
+    high_freq_norm = high_freq / (np.max(np.abs(high_freq)) + 1e-8)
+
+    win_samples = max(int(0.008 * sr), 12)
+    half_win = win_samples // 2
+    rms_broad = np.zeros_like(times)
+    rms_high = np.zeros_like(times)
+
+    for i, t in enumerate(times):
+        center = int(t * sr)
+        i0 = max(0, center - half_win)
+        i1 = min(len(norm_samples), center + half_win)
+        if i1 > i0:
+            rms_broad[i] = np.sqrt(np.mean(norm_samples[i0:i1] ** 2))
+            rms_high[i] = np.sqrt(np.mean(high_freq_norm[i0:i1] ** 2))
+
+    b_norm = np.clip(rms_broad / max(float(np.percentile(rms_broad, 99)) if rms_broad.size else 1.0, 1e-6), 0.0, 1.0)
+    h_norm = np.clip(rms_high / max(float(np.percentile(rms_high, 98.5)) if rms_high.size else 1.0, 1e-6), 0.0, 1.0)
+    radical_energy = np.maximum(b_norm, 0.92 * h_norm) ** 1.35
+
+    pitch_obj = snd.to_pitch_cc(
+        time_step=dt,
+        pitch_floor=f0_min,
+        pitch_ceiling=f0_max,
+        voicing_threshold=0.45,
+        silence_threshold=0.04,
+        octave_cost=0.02,
+    )
+    raw_f0 = np.array([pitch_obj.get_value_at_time(t) for t in times], dtype=float)
+
+    energy_gate = b_norm > 0.06
+    voiced_mask = (~np.isnan(raw_f0)) & (raw_f0 > 0) & energy_gate
+
+    if np.sum(voiced_mask) >= 2:
+        semitones = 12.0 * np.log2(raw_f0[voiced_mask] / 100.0)
+        f_interp = interp1d(
+            times[voiced_mask],
+            semitones,
+            kind="linear",
+            bounds_error=False,
+            fill_value=(semitones[0], semitones[-1]),
+        )
+        interp_st = gaussian_filter1d(f_interp(times), sigma=2.2)
+        st_mid = float(np.median(semitones))
+        hz_mid = float(100.0 * (2.0 ** (st_mid / 12.0)))
+        st_lo = float(np.percentile(interp_st[voiced_mask], 1))
+        st_hi = float(np.percentile(interp_st[voiced_mask], 99))
+    else:
+        interp_st = np.zeros_like(times)
+        st_mid, hz_mid = 0.0, 100.0
+        st_lo, st_hi = 0.0, 1.0
+
+    hz_lo = float(100.0 * (2.0 ** (st_lo / 12.0)))
+    hz_hi = float(100.0 * (2.0 ** (st_hi / 12.0)))
+    norm_pitch = np.clip((interp_st - st_lo) / max(st_hi - st_lo, 1e-6), 0.0, 1.0)
+    norm_mid = float(np.clip((st_mid - st_lo) / max(st_hi - st_lo, 1e-6), 0.0, 1.0))
+
+    return {
+        "times": times,
+        "sample_times": sample_times,
+        "norm_samples": norm_samples,
+        "norm_pitch": norm_pitch,
+        "norm_mid": norm_mid,
+        "norm_energy": radical_energy,
+        "semitones": interp_st,
+        "voiced_mask": voiced_mask,
+        "st_range": float(st_hi - st_lo),
+        "hz_bounds": (hz_lo, hz_mid, hz_hi),
+    }
+
+
+def extract_radical_prosody_gated(
+    wav_path: str,
+    f0_min: float = 55.0,
+    f0_max: float = 360.0,
+) -> dict:
+    with open(wav_path, "rb") as f:
+        return extract_radical_prosody_gated_bytes(f.read(), f0_min=f0_min, f0_max=f0_max)
