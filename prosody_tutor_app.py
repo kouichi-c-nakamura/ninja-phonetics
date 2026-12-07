@@ -3,17 +3,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import tempfile
 import wave
 
 from google import genai
 from google.genai import types
-import matplotlib.pyplot as plt
-from matplotlib.collections import LineCollection
 import numpy as np
 import requests
 import streamlit as st
-import streamlit.components.v1 as components
 import torchaudio
 
 from prosody_curve import (
@@ -45,9 +41,6 @@ except ImportError:
     pass
 
 
-# =====================================================================
-# Accent & Voice Catalog (Conversational)
-# =====================================================================
 VOICE_CATALOG: dict[str, dict[str, str]] = {
     "US (Conversational)": {
         "Roger (US)": "CwhRBWXzGAHq8TQ4Fs17",
@@ -174,10 +167,8 @@ def adjust_speed_and_slice_wav(
         e = s + MAX_WINDOW_SEC
 
     seg = waveform[:, int(s * sr) : int(e * sr)]
-
     target_sr = max(1000, int(round(sr * speed)))
     stretched = torchaudio.functional.resample(seg, orig_freq=target_sr, new_freq=sr)
-
     return tensor_to_wav_bytes(stretched, sr)
 
 
@@ -190,10 +181,6 @@ def refine_word_boundaries_by_energy(
     aligned_lines: list[list[dict]],
     prosody: dict,
 ) -> list[list[dict]]:
-    """
-    Snaps MMS_FA word/syllable boundaries onto actual acoustic energy regions
-    so leading silence gaps are not mislabeled as stressed syllables.
-    """
     times = np.asarray(prosody["times"], dtype=float)
     energy = np.asarray(prosody["norm_energy"], dtype=float)
     active_thresh = 0.08
@@ -236,371 +223,349 @@ def refine_word_boundaries_by_energy(
     return refined_lines
 
 
-def render_interactive_prosody_player(
+def _svg_escape(s: str) -> str:
+    return (
+        str(s)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def build_svg_prosody_html(
     wav_bytes: bytes,
     aligned_lines: list[list[dict]],
     prosody: dict,
+    title_text: str = "",
     intent_note: str = "",
-    wave_scale: float = 0.42,
-    x_scale: float = 1.0,
+    key_ipa: list[dict] | None = None,
+    wave_scale: float = 0.34,
+    x_scale: float = 0.5,
+    font_px: int = 16,
     show_curve: bool = True,
     show_text: bool = True,
-    initial_rate: float = 1.0,
-) -> None:
+    show_ipa: bool = False,
+    standalone_page: bool = False,
+) -> str:
     """
-    1. Draws vertical word-boundary boxes spanning BOTH the composite curve and word labels.
-    2. Embeds an HTML5 interactive player where a glowing dot moves along the exact F0
-       pitch curve in real time (60fps) during audio playback, and clicking any word jumps to it.
+    Builds an interactive SVG + HTML/CSS prosody player.
+    When standalone_page=True, wraps in a self-contained HTML document for student handouts.
     """
     snapped_lines = refine_word_boundaries_by_energy(aligned_lines, prosody)
     valid_lines = [lw for lw in snapped_lines if lw]
-    if not valid_lines:
-        st.warning("アライメント可能な単語境界が見つかりませんでした。")
-        return
-
-    n_lines = len(valid_lines)
-    row_height = 3.05
-    x_left_margin = 0.95
-    plot_width = 10.6 * float(x_scale)
-    x_right_margin = 0.50
-    fig_w = x_left_margin + plot_width + x_right_margin
-    fig_h = row_height * n_lines + 0.9
-    aspect_ratio = fig_h / max(fig_w, 1e-6)
-    dpi = 150
-    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
-    fig.patch.set_facecolor("#FFFFFF")
-    ax.set_facecolor("#FFFFFF")
-
-    COLOR_TEAL = "#1E8494"
-    COLOR_ORANGE = "#F26419"
-    COLOR_TEXT_DARK = "#2B2D42"
+    n_lines = max(1, len(valid_lines))
 
     line_spans = []
-    for line_words in valid_lines:
-        t0 = max(0.0, line_words[0]["start"] - 0.05)
-        t1 = line_words[-1]["end"] + 0.06
-        line_spans.append((t0, t1, t1 - t0))
-    max_dur = max(span[2] for span in line_spans)
+    for lw in valid_lines:
+        t0 = max(0.0, lw[0]["start"] - 0.05)
+        t1 = lw[-1]["end"] + 0.06
+        line_spans.append((t0, t1, max(0.2, t1 - t0)))
+    max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    px_per_sec = plot_width / max(max_dur, 0.5)
+    base_plot_w = 960.0 * float(x_scale)
+    left_m = 72.0
+    right_m = 28.0
+    vb_w = int(round(left_m + base_plot_w + right_m))
+    px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    x_lim_max = x_left_margin + plot_width + 0.5
-    y_lim_min = -0.25
-    y_lim_max = n_lines * row_height + 0.25
+    row_h = 225.0 if show_curve else 92.0
+    top_pad = 44.0 if (title_text or (intent_note and show_text)) else 16.0
+    vb_h = int(round(top_pad + row_h * n_lines + 18.0))
 
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
+    p_energy = np.asarray(prosody["norm_energy"], dtype=float)
+    p_voiced = np.asarray(prosody.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
     s_times = np.asarray(prosody["sample_times"], dtype=float)
     s_amps = np.asarray(prosody["norm_samples"], dtype=float)
-    hz_lo, hz_mid, hz_hi = prosody["hz_bounds"]
-    norm_mid = float(prosody["norm_mid"])
+    hz_lo, hz_mid, hz_hi = prosody.get("hz_bounds", (75.0, 150.0, 300.0))
+    norm_mid = float(prosody.get("norm_mid", 0.5))
 
-    js_lines_meta = []
-    js_word_boxes = []
+    svg_parts: list[str] = []
+    js_lines: list[dict] = []
+    js_words: list[dict] = []
 
-    for line_idx, (line_words, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
-        y_base = (n_lines - 1 - line_idx) * row_height
-        y_text = y_base + 0.24
-        y_pitch_floor = y_text + 0.72
-        pitch_span_y = 1.35
-
-        box_y_bot = y_base + 0.08
-        box_y_top = y_pitch_floor + pitch_span_y + 0.18
-
-        def t_to_x(t_val, _t0=t_start):
-            return x_left_margin + (t_val - _t0) * px_per_sec
-
-        # Line badge
-        ax.scatter([0.24], [y_text + 0.18], s=230, color=COLOR_TEAL, zorder=5)
-        ax.text(
-            0.24, y_text + 0.18, str(line_idx + 1),
-            color="white", fontsize=10, fontweight="bold",
-            ha="center", va="center", zorder=6,
+    if title_text:
+        svg_parts.append(
+            f'<text x="{left_m}" y="16" font-size="12" font-weight="600" fill="#495057">{_svg_escape(title_text)}</text>'
+        )
+    if intent_note and show_text:
+        svg_parts.append(
+            f'<text x="{left_m}" y="32" font-size="11.5" font-style="italic" fill="#1E8494">Intent: {_svg_escape(intent_note)}</text>'
         )
 
-        x_line_0 = t_to_x(t_start)
-        x_line_1 = t_to_x(t_end)
+    for l_idx, (line_words, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
+        y_base = top_pad + l_idx * row_h
+        y_text = y_base + row_h - 24.0
+        y_floor = y_text - 24.0 if show_curve else (y_base + 42.0)
+        y_span = 112.0
 
-        # Horizontal pitch reference lines (Max / Median / Min Hz)
-        y_top = y_pitch_floor + pitch_span_y
-        y_mid = y_pitch_floor + pitch_span_y * norm_mid
-        y_bot = y_pitch_floor
+        def t_to_x(t_val: float, _t0: float = t_start) -> float:
+            return left_m + (t_val - _t0) * px_per_sec
+
+        x0 = t_to_x(t_start)
+        x1 = t_to_x(t_end)
+        badge_y = y_floor - y_span * 0.45
+
+        svg_parts.append(
+            f'<circle cx="26" cy="{badge_y:.1f}" r="11" fill="#1E8494"/>'
+            f'<text x="26" y="{badge_y + 0.5:.1f}" font-size="11" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">{l_idx + 1}</text>'
+        )
 
         if show_curve:
-            ax.plot([x_line_0, x_line_1], [y_top, y_top], color="#E9ECEF", lw=0.8, ls=":", zorder=1)
-            ax.plot([x_line_0, x_line_1], [y_mid, y_mid], color="#DEE2E6", lw=0.9, ls="--", zorder=1)
-            ax.plot([x_line_0, x_line_1], [y_bot, y_bot], color="#E9ECEF", lw=0.9, ls="-", zorder=1)
-
-            ax.text(x_line_0 - 0.08, y_top, f"{hz_hi:.0f}Hz", fontsize=7.0, color="#ADB5BD", ha="right", va="center")
-            ax.text(x_line_0 - 0.08, y_mid, f"{hz_mid:.0f}Hz", fontsize=7.5, color="#868E96", fontweight="bold", ha="right", va="center")
-            ax.text(x_line_0 - 0.08, y_bot, f"{hz_lo:.0f}Hz", fontsize=7.0, color="#ADB5BD", ha="right", va="center")
-
-        focus_t_intervals = []
-        for w_i, w_item in enumerate(line_words):
-            wx0 = t_to_x(w_item["start"])
-            wx1 = t_to_x(w_item["end"])
-            wx_mid = 0.5 * (wx0 + wx1)
-            w_dur_ms = (w_item["end"] - w_item["start"]) * 1000.0
-
-            syls = w_item["syllables"]
-            has_nuclear = any(s["stress"] == 2 for s in syls)
-            has_lexical = any(s["stress"] == 1 for s in syls)
-            for syl in syls:
-                if syl["stress"] == 2:
-                    focus_t_intervals.append((syl["start"] - 0.015, syl["end"] + 0.015))
-
-            fill_col = "#FFF4EC" if has_nuclear else ("#F8F9FA" if w_i % 2 == 0 else "#FFFFFF")
-            edge_col = "#F4A261" if has_nuclear else "#CED4DA"
-            rect = plt.Rectangle(
-                (wx0, box_y_bot),
-                wx1 - wx0,
-                box_y_top - box_y_bot,
-                facecolor=fill_col,
-                edgecolor=edge_col,
-                linewidth=0.9,
-                alpha=0.85,
-                zorder=1,
+            y_top = y_floor - y_span
+            y_mid = y_floor - y_span * norm_mid
+            svg_parts.append(
+                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E9ECEF" stroke-width="1" stroke-dasharray="2,3"/>'
+                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#DEE2E6" stroke-width="1" stroke-dasharray="4,4"/>'
+                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#DEE2E6" stroke-width="1.2"/>'
+                f'<text x="{x0 - 8:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+                f'<text x="{x0 - 8:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+                f'<text x="{x0 - 8:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#ADB5BD" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
             )
-            ax.add_patch(rect)
+
+        box_top = y_floor - y_span - 10.0
+        box_bot = y_text + 12.0 if show_text else (y_floor + 12.0)
+        focus_intervals: list[tuple[float, float]] = []
+
+        for w_i, w_item in enumerate(line_words):
+            wx0 = t_to_x(float(w_item["start"]))
+            wx1 = t_to_x(float(w_item["end"]))
+            box_w = max(4.0, wx1 - wx0)
+            wx_mid = 0.5 * (wx0 + wx1)
+
+            syls = w_item.get("syllables", [])
+            has_nuc = any(s.get("stress") == 2 for s in syls)
+            has_lex = any(s.get("stress") == 1 for s in syls)
+            for s in syls:
+                if s.get("stress") == 2:
+                    focus_intervals.append((float(s["start"]) - 0.015, float(s["end"]) + 0.015))
+
+            fill_c = "#FFF4EC" if has_nuc else ("#F8F9FA" if w_i % 2 == 0 else "#FFFFFF")
+            stroke_c = "#F4A261" if has_nuc else "#CED4DA"
+            svg_parts.append(
+                f'<rect class="word-box" data-t0="{float(w_item["start"]):.4f}" '
+                f'x="{wx0:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" height="{box_bot - box_top:.1f}" '
+                f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="1" fill-opacity="0.85" style="cursor:pointer;"/>'
+            )
 
             if show_text:
-                font_sz = 13.5 if w_dur_ms < 110 else (16 if w_dur_ms < 180 else 18.5)
-                ax.text(
-                    wx_mid, y_text,
-                    w_item["word"],
-                    fontsize=font_sz,
-                    fontweight="bold" if (has_nuclear or has_lexical) else "normal",
-                    color=COLOR_ORANGE if has_nuclear else (COLOR_TEXT_DARK if has_lexical else "#6C757D"),
-                    ha="center", va="bottom", family="sans-serif",
-                    zorder=5,
+                w_color = "#F26419" if has_nuc else ("#2B2D42" if has_lex else "#6C757D")
+                w_weight = "700" if (has_nuc or has_lex) else "400"
+                w_size = font_px + (2 if has_nuc else 0)
+                svg_parts.append(
+                    f'<text class="word-label" data-t0="{float(w_item["start"]):.4f}" data-t1="{float(w_item["end"]):.4f}" '
+                    f'x="{wx_mid:.1f}" y="{y_text:.1f}" font-size="{w_size}" font-weight="{w_weight}" '
+                    f'fill="{w_color}" text-anchor="middle" dominant-baseline="auto" style="cursor:pointer;">'
+                    f'{_svg_escape(w_item["word"])}</text>'
                 )
 
-            js_word_boxes.append({
-                "x0_frac": float(wx0 / x_lim_max),
-                "x1_frac": float(wx1 / x_lim_max),
-                "y0_frac": float(1.0 - (box_y_top - y_lim_min) / (y_lim_max - y_lim_min)),
-                "y1_frac": float(1.0 - (box_y_bot - y_lim_min) / (y_lim_max - y_lim_min)),
-                "t_start": float(w_item["start"]),
-                "t_end": float(w_item["end"]),
+            js_words.append({
+                "t0": float(w_item["start"]),
+                "t1": float(w_item["end"]),
+                "x0": float(wx0),
+                "x1": float(wx1),
+                "y0": float(box_top),
+                "y1": float(box_bot),
             })
 
         if show_curve:
-            # Layer 1: Background Pitch-Modulated Sound Wave
+            # Background soundwave modulated around pitch baseline: y(t) = pitch(t) - k * wave(t)
             w_mask = (s_times >= t_start) & (s_times <= t_end)
             if np.sum(w_mask) > 10:
                 wt = s_times[w_mask]
                 wa = s_amps[w_mask]
-                step = max(1, len(wt) // 5000)
-                wt_sub = wt[::step]
-                wa_sub = wa[::step]
+                step = max(1, len(wt) // 1200)
+                wt_s = wt[::step]
+                wa_s = wa[::step]
+                p_at_w = np.interp(wt_s, p_times, p_norm)
+                wx_s = left_m + (wt_s - t_start) * px_per_sec
+                wy_s = (y_floor - y_span * p_at_w) - (y_span * wave_scale) * wa_s
+                d_wave = " ".join(
+                    f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_s[k]:.1f}"
+                    for k in range(len(wx_s))
+                )
+                svg_parts.append(
+                    f'<path d="{d_wave}" fill="none" stroke="#6C757D" stroke-width="0.8" stroke-opacity="0.38"/>'
+                )
 
-                pitch_at_samples = np.interp(wt_sub, p_times, p_norm)
-                y_base_wave = y_pitch_floor + pitch_span_y * pitch_at_samples
-                y_wave = y_base_wave + wave_scale * wa_sub
-                x_wave = t_to_x(wt_sub)
+            # Foreground F0 pitch curve with RMS thickness & nuclear orange highlight
+            p_mask = (p_times >= t_start) & (p_times <= t_end)
+            if np.sum(p_mask) > 2:
+                pt_s = p_times[p_mask]
+                px_s = left_m + (pt_s - t_start) * px_per_sec
+                py_s = y_floor - y_span * p_norm[p_mask]
+                pe_s = p_energy[p_mask]
+                pv_s = p_voiced[p_mask]
 
-                pts_w = np.array([x_wave, y_wave]).T.reshape(-1, 1, 2)
-                segs_w = np.concatenate([pts_w[:-1], pts_w[1:]], axis=1)
-                t_mids_w = 0.5 * (wt_sub[:-1] + wt_sub[1:])
-                cols_w = [
-                    COLOR_ORANGE if any(ft0 <= tm <= ft1 for ft0, ft1 in focus_t_intervals) else COLOR_TEAL
-                    for tm in t_mids_w
-                ]
-                lc_wave = LineCollection(segs_w, colors=cols_w, linewidths=0.65, alpha=0.40, zorder=3)
-                ax.add_collection(lc_wave)
+                for k in range(len(pt_s) - 1):
+                    tm = 0.5 * (pt_s[k] + pt_s[k + 1])
+                    is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
+                    col = "#F26419" if is_nuc else "#1E8494"
+                    sw = 1.2 + 6.8 * float(0.5 * (pe_s[k] + pe_s[k + 1]))
+                    dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
+                    svg_parts.append(
+                        f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                        f'stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round"{dash}/>'
+                    )
 
-        # Layer 2: Foreground Core Pitch Curve (also used for JS dot trajectory)
+        # Playhead line + moving dot on F0 curve for this line
         p_mask = (p_times >= t_start) & (p_times <= t_end)
-        if np.sum(p_mask) > 2:
-            pt_sub = p_times[p_mask]
-            px_sub = t_to_x(pt_sub)
-            py_sub = y_pitch_floor + pitch_span_y * p_norm[p_mask]
-
-            if show_curve:
-                pts_p = np.array([px_sub, py_sub]).T.reshape(-1, 1, 2)
-                segs_p = np.concatenate([pts_p[:-1], pts_p[1:]], axis=1)
-                t_mids_p = 0.5 * (pt_sub[:-1] + pt_sub[1:])
-                cols_p = [
-                    COLOR_ORANGE if any(ft0 <= tm <= ft1 for ft0, ft1 in focus_t_intervals) else COLOR_TEAL
-                    for tm in t_mids_p
-                ]
-                lc_pitch = LineCollection(segs_p, colors=cols_p, linewidths=2.3, capstyle="round", alpha=0.98, zorder=4)
-                ax.add_collection(lc_pitch)
-
-            js_lines_meta.append({
-                "t_start": float(t_start),
-                "t_end": float(t_end),
-                "t_arr": [round(float(t), 4) for t in pt_sub],
-                "x_frac": [round(float(x / x_lim_max), 5) for x in px_sub],
-                "y_frac": [round(float(1.0 - (y - y_lim_min) / (y_lim_max - y_lim_min)), 5) for y in py_sub],
-                "y_top_frac": round(float(1.0 - (box_y_top - y_lim_min) / (y_lim_max - y_lim_min)), 5),
-                "y_bot_frac": round(float(1.0 - (box_y_bot - y_lim_min) / (y_lim_max - y_lim_min)), 5),
+        if np.sum(p_mask) > 1:
+            pt_s = p_times[p_mask]
+            px_s = left_m + (pt_s - t_start) * px_per_sec
+            py_s = y_floor - y_span * p_norm[p_mask]
+            svg_parts.append(
+                f'<line id="ph_line_{l_idx}" x1="{x0:.1f}" y1="{box_top:.1f}" x2="{x0:.1f}" y2="{box_bot:.1f}" '
+                f'stroke="#D90429" stroke-width="1.5" stroke-opacity="0.55" visibility="hidden"/>'
+                f'<circle id="ph_dot_{l_idx}" cx="{px_s[0]:.1f}" cy="{py_s[0]:.1f}" r="6" '
+                f'fill="#D90429" stroke="#FFFFFF" stroke-width="2" visibility="hidden"/>'
+            )
+            js_lines.append({
+                "idx": l_idx,
+                "t0": float(t_start),
+                "t1": float(t_end),
+                "ts": [round(float(v), 4) for v in pt_s],
+                "xs": [round(float(v), 2) for v in px_s],
+                "ys": [round(float(v), 2) for v in py_s],
             })
 
-    ax.set_xlim(0, x_lim_max)
-    ax.set_ylim(y_lim_min, y_lim_max)
-    ax.axis("off")
+    b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+    ipa_block = ""
+    if show_ipa and key_ipa:
+        cards = "".join(
+            f"<div class='ipa-card'><b>{_svg_escape(it.get('word', ''))}</b> "
+            f"<code>{_svg_escape(it.get('ipa', ''))}</code>"
+            f"<div class='ipa-tip'>{_svg_escape(it.get('tip', ''))}</div></div>"
+            for it in key_ipa
+        )
+        ipa_block = f"<div class='ipa-wrap'><div class='ipa-title'>Key Vocabulary IPA</div><div class='ipa-grid'>{cards}</div></div>"
 
-    title_str = (
-        f"Composite Prosody Scope: y(t) = Pitch F0(t) [solid core] + k·Waveform(t) [translucent]\n"
-        f"Vertical Boxes = Word Boundaries  |  Click any word box to jump & play"
-    )
-    if intent_note and show_text:
-        title_str += f"  |  Intent: {intent_note}"
-    ax.set_title(title_str, fontsize=9.8, color="#495057", loc="left", pad=10)
-
-    fig.subplots_adjust(left=0, right=1, top=0.90, bottom=0)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=dpi)
-    plt.close(fig)
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        tmp.write(wav_bytes)
-        tmp_wav_path = tmp.name
-    try:
-        with open(tmp_wav_path, "rb") as f:
-            wav_b64 = base64.b64encode(f.read()).decode("ascii")
-    finally:
-        Path(tmp_wav_path).unlink(missing_ok=True)
-
-    uid = f"np_scope_{np.random.randint(100000, 999999)}"
-    rate_options_html = "".join(
-        f'<option value="{r}"{" selected" if abs(r - initial_rate) < 1e-6 else ""}>{r:.1f}x</option>'
-        for r in [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2]
+    svg_markup = (
+        f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" width="100%" '
+        f'style="display:block;max-width:100%;height:auto;background:#FFFFFF;border-radius:6px;">'
+        + "".join(svg_parts)
+        + "</svg>"
     )
 
-    img_width_pct = max(100, int(round(float(x_scale) * 100)))
-    est_height = int(max(420, 1200 * aspect_ratio + 140))
-
-    html = f"""
-    <div id="{uid}_wrap" style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; width: 100%; border: 1px solid #DEE2E6; border-radius: 10px; padding: 12px; background: #FFF; box-sizing: border-box;">
-      <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 8px;">
-        <audio id="{uid}_audio" controls style="height: 34px; flex: 1;">
-          <source src="data:audio/wav;base64,{wav_b64}" type="audio/wav">
-        </audio>
-        <label style="font-size: 12px; color: #495057;">
-          Speed:
-          <select id="{uid}_rate" style="padding: 3px 6px; border-radius: 4px; border: 1px solid #CED4DA;">
-            {rate_options_html}
-          </select>
-        </label>
+    body_html = f"""
+    <div class="pt-card">
+      <div class="pt-controls">
+        <audio id="pt_audio" controls src="data:audio/wav;base64,{b64_wav}"></audio>
       </div>
-      <div style="width: 100%; overflow-x: auto;">
-        <div style="position: relative; width: {img_width_pct}%; user-select: none;">
-          <img id="{uid}_img" src="data:image/png;base64,{img_b64}" style="width: 100%; display: block; border-radius: 6px;" />
-          <canvas id="{uid}_canvas" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; cursor: pointer;"></canvas>
-        </div>
-      </div>
+      <div class="pt-svg-stage">{svg_markup}</div>
+      {ipa_block}
     </div>
     <script>
-    (function() {{
-      const audio = document.getElementById("{uid}_audio");
-      const rateSel = document.getElementById("{uid}_rate");
-      const img = document.getElementById("{uid}_img");
-      const canvas = document.getElementById("{uid}_canvas");
-      const ctx = canvas.getContext("2d");
-      const lines = {json.dumps(js_lines_meta)};
-      const words = {json.dumps(js_word_boxes)};
+    (() => {{
+      const audio = document.getElementById("pt_audio");
+      const svg = document.getElementById("pt_svg");
+      const LINES = {json.dumps(js_lines)};
+      const WORDS = {json.dumps(js_words)};
 
-      audio.playbackRate = parseFloat(rateSel.value);
-      rateSel.addEventListener("change", () => {{
-        audio.playbackRate = parseFloat(rateSel.value);
-      }});
-
-      function syncFrameHeight() {{
-        const wrap = document.getElementById("{uid}_wrap");
-        if (wrap && window.frameElement) {{
-          window.frameElement.style.height = (wrap.scrollHeight + 16) + "px";
-        }}
-      }}
-
-      function resizeCanvas() {{
-        if (!img.clientWidth || !img.clientHeight) return;
-        canvas.width = img.clientWidth * window.devicePixelRatio;
-        canvas.height = img.clientHeight * window.devicePixelRatio;
-        syncFrameHeight();
-      }}
-
-      img.addEventListener("load", () => {{
-        resizeCanvas();
-        syncFrameHeight();
-      }});
-      window.addEventListener("resize", () => {{
-        resizeCanvas();
-        syncFrameHeight();
-      }});
-      resizeCanvas();
-      syncFrameHeight();
-
-      canvas.addEventListener("click", (e) => {{
-        const rect = canvas.getBoundingClientRect();
-        const xf = (e.clientX - rect.left) / rect.width;
-        const yf = (e.clientY - rect.top) / rect.height;
-        for (const w of words) {{
-          if (xf >= w.x0_frac && xf <= w.x1_frac && yf >= w.y0_frac && yf <= w.y1_frac) {{
-            audio.currentTime = Math.max(0, w.t_start - 0.02);
-            audio.play();
-            return;
-          }}
-        }}
-      }});
-
-      function interpPoint(line, t) {{
-        const ts = line.t_arr;
+      function interpXY(line, t) {{
+        const ts = line.ts;
         if (!ts || ts.length === 0) return null;
-        if (t <= ts[0]) return {{ x: line.x_frac[0], y: line.y_frac[0] }};
-        if (t >= ts[ts.length - 1]) return {{ x: line.x_frac[ts.length - 1], y: line.y_frac[ts.length - 1] }};
+        if (t <= ts[0]) return {{ x: line.xs[0], y: line.ys[0] }};
+        if (t >= ts[ts.length - 1]) return {{ x: line.xs[ts.length - 1], y: line.ys[ts.length - 1] }};
         let lo = 0, hi = ts.length - 1;
         while (hi - lo > 1) {{
           const mid = (lo + hi) >> 1;
           if (ts[mid] <= t) lo = mid; else hi = mid;
         }}
-        const alpha = (t - ts[lo]) / Math.max(ts[hi] - ts[lo], 1e-6);
+        const a = (t - ts[lo]) / Math.max(ts[hi] - ts[lo], 1e-6);
         return {{
-          x: line.x_frac[lo] + alpha * (line.x_frac[hi] - line.x_frac[lo]),
-          y: line.y_frac[lo] + alpha * (line.y_frac[hi] - line.y_frac[lo])
+          x: line.xs[lo] + a * (line.xs[hi] - line.xs[lo]),
+          y: line.ys[lo] + a * (line.ys[hi] - line.ys[lo])
         }};
       }}
 
-      function drawPlayhead() {{
-        if (canvas.width === 0) resizeCanvas();
-        const W = canvas.width;
-        const H = canvas.height;
-        ctx.clearRect(0, 0, W, H);
+      function syncVisuals() {{
+        const t = audio.currentTime || 0;
+        LINES.forEach(ln => {{
+          const lineEl = document.getElementById("ph_line_" + ln.idx);
+          const dotEl = document.getElementById("ph_dot_" + ln.idx);
+          if (!lineEl || !dotEl) return;
+          if (t >= ln.t0 && t <= ln.t1) {{
+            const pt = interpXY(ln, t);
+            if (pt) {{
+              lineEl.setAttribute("x1", pt.x);
+              lineEl.setAttribute("x2", pt.x);
+              lineEl.setAttribute("visibility", "visible");
+              dotEl.setAttribute("cx", pt.x);
+              dotEl.setAttribute("cy", pt.y);
+              dotEl.setAttribute("visibility", "visible");
+            }}
+          }} else {{
+            lineEl.setAttribute("visibility", "hidden");
+            dotEl.setAttribute("visibility", "hidden");
+          }}
+        }});
 
-        const t = audio.currentTime;
-        for (const line of lines) {{
-          if (t >= line.t_start && t <= line.t_end) {{
-            const pt = interpPoint(line, t);
-            if (!pt) break;
-            const px = pt.x * W;
-            const py = pt.y * H;
+        svg.querySelectorAll(".word-label").forEach(el => {{
+          const w0 = parseFloat(el.getAttribute("data-t0") || "0");
+          const w1 = parseFloat(el.getAttribute("data-t1") || "0");
+          if (!audio.paused && t >= w0 && t <= w1) {{
+            el.setAttribute("text-decoration", "underline");
+          }} else {{
+            el.removeAttribute("text-decoration");
+          }}
+        }});
 
-            ctx.beginPath();
-            ctx.moveTo(px, line.y_top_frac * H);
-            ctx.lineTo(px, line.y_bot_frac * H);
-            ctx.strokeStyle = "rgba(217, 4, 41, 0.55)";
-            ctx.lineWidth = 2.0 * window.devicePixelRatio;
-            ctx.stroke();
+        if (!audio.paused && !audio.ended) {{
+          requestAnimationFrame(syncVisuals);
+        }}
+      }}
 
-            ctx.beginPath();
-            ctx.arc(px, py, 6.5 * window.devicePixelRatio, 0, Math.PI * 2);
-            ctx.fillStyle = "#D90429";
-            ctx.fill();
-            ctx.lineWidth = 2.2 * window.devicePixelRatio;
-            ctx.strokeStyle = "#FFFFFF";
-            ctx.stroke();
-            break;
+      svg.addEventListener("click", (ev) => {{
+        const ctm = svg.getScreenCTM();
+        if (!ctm) return;
+        const pt = svg.createSVGPoint();
+        pt.x = ev.clientX;
+        pt.y = ev.clientY;
+        const loc = pt.matrixTransform(ctm.inverse());
+        for (const w of WORDS) {{
+          if (loc.x >= w.x0 && loc.x <= w.x1 && loc.y >= w.y0 && loc.y <= w.y1) {{
+            audio.currentTime = Math.max(0, w.t0 - 0.02);
+            audio.play();
+            requestAnimationFrame(syncVisuals);
+            return;
           }}
         }}
-        requestAnimationFrame(drawPlayhead);
-      }}
-      requestAnimationFrame(drawPlayhead);
+      }});
+
+      ["play", "timeupdate", "seeked", "pause", "ended"].forEach(evName => {{
+        audio.addEventListener(evName, syncVisuals);
+      }});
+      syncVisuals();
     }})();
     </script>
     """
-    components.html(html, height=est_height, scrolling=False)
+
+    style_css = """
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 8px; background: #f8f9fa; }
+      .pt-card { background: #ffffff; border: 1px solid #dee2e6; border-radius: 10px; padding: 12px; }
+      .pt-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+      .pt-controls audio { width: 100%; height: 36px; }
+      .pt-svg-stage { width: 100%; overflow-x: auto; }
+      .ipa-wrap { margin-top: 10px; }
+      .ipa-title { font-size: 12px; font-weight: 600; color: #495057; margin-bottom: 6px; }
+      .ipa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+      .ipa-card { padding: 6px 10px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 13px; }
+      .ipa-tip { font-size: 12px; color: #495057; margin-top: 2px; }
+    </style>
+    """
+
+    if standalone_page:
+        safe_title = _svg_escape(title_text or "Prosody Tutor Handout")
+        return (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{safe_title}</title>{style_css}</head><body>{body_html}</body></html>"
+        )
+    return f"{style_css}{body_html}"
 
 
 def main() -> None:
@@ -705,7 +670,7 @@ def main() -> None:
 
     window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
 
-    t1, t2, t3, t4 = st.columns([0.9, 0.9, 1.1, 2.1])
+    t1, t2, t3, t4, t5 = st.columns([0.8, 0.8, 1.0, 1.4, 1.0])
     show_curve = t1.toggle("Curve", value=True, key="tog_curve")
     show_text = t2.toggle("Text", value=True, key="tog_text")
     show_ipa = t3.toggle("IPA symbols", value=False, key="tog_ipa")
@@ -717,20 +682,17 @@ def main() -> None:
         step=0.1,
         key="tutor_x_scale",
     )
+    font_px = t5.slider(
+        "文字サイズ",
+        min_value=12,
+        max_value=28,
+        value=16,
+        step=1,
+        key="tutor_font_px",
+    )
 
     plan = active["plan"]
-    if show_ipa:
-        st.markdown("**ピックアップ単語の IPA**")
-        ipa_items = plan.get("key_ipa", [])
-        if ipa_items:
-            cols = st.columns(min(len(ipa_items), 3))
-            for i, item in enumerate(ipa_items):
-                with cols[i % len(cols)]:
-                    st.markdown(f"- **{item.get('word', '')}** `{item.get('ipa', '')}` — {item.get('tip', '')}")
-        else:
-            st.caption("IPA 候補はありません。")
-
-    if show_curve or show_text:
+    if show_curve or show_text or show_ipa:
         try:
             analysis_key = f"{st.session_state['tutor_active_key']}|{win_start:.2f}|{win_end:.2f}|{speed:.1f}"
             cached_analysis = st.session_state["tutor_analysis_cache"].get(analysis_key)
@@ -743,16 +705,47 @@ def main() -> None:
                 }
                 st.session_state["tutor_analysis_cache"][analysis_key] = cached_analysis
 
-            render_interactive_prosody_player(
+            hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s, {speed:.1f}x)"
+            preview_html = build_svg_prosody_html(
                 wav_bytes=window_wav,
                 aligned_lines=cached_analysis["aligned_lines"],
                 prosody=cached_analysis["gated_prosody"],
+                title_text=hdr_title,
                 intent_note=plan.get("intent_note", ""),
-                wave_scale=0.42,
+                key_ipa=plan.get("key_ipa", []),
+                wave_scale=0.34,
                 x_scale=x_scale,
+                font_px=font_px,
                 show_curve=show_curve,
                 show_text=show_text,
-                initial_rate=speed,
+                show_ipa=show_ipa,
+                standalone_page=False,
+            )
+            n_lines = max(1, len(cached_analysis["aligned_lines"]))
+            est_h = int((240 if show_curve else 110) * n_lines + (150 if show_ipa else 90))
+            st.iframe(preview_html, height=est_h)
+
+            handout_html = build_svg_prosody_html(
+                wav_bytes=window_wav,
+                aligned_lines=cached_analysis["aligned_lines"],
+                prosody=cached_analysis["gated_prosody"],
+                title_text=hdr_title,
+                intent_note=plan.get("intent_note", ""),
+                key_ipa=plan.get("key_ipa", []),
+                wave_scale=0.34,
+                x_scale=x_scale,
+                font_px=font_px,
+                show_curve=show_curve,
+                show_text=show_text,
+                show_ipa=show_ipa,
+                standalone_page=True,
+            )
+            st.download_button(
+                label="📄 生徒配布用 HTML をダウンロード",
+                data=handout_html.encode("utf-8"),
+                file_name=f"prosody_handout_{st.session_state['tutor_active_key']}.html",
+                mime="text/html",
+                use_container_width=True,
             )
         except Exception as err:
             st.error(f"描画エラー: {err}")
