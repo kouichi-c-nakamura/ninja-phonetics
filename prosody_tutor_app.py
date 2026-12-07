@@ -242,6 +242,7 @@ def render_interactive_prosody_player(
     prosody: dict,
     intent_note: str = "",
     wave_scale: float = 0.42,
+    x_scale: float = 1.0,
     show_curve: bool = True,
     show_text: bool = True,
     initial_rate: float = 1.0,
@@ -259,7 +260,12 @@ def render_interactive_prosody_player(
 
     n_lines = len(valid_lines)
     row_height = 3.05
-    fig_w, fig_h = 12.5, row_height * n_lines + 0.9
+    x_left_margin = 0.95
+    plot_width = 10.6 * float(x_scale)
+    x_right_margin = 0.50
+    fig_w = x_left_margin + plot_width + x_right_margin
+    fig_h = row_height * n_lines + 0.9
+    aspect_ratio = fig_h / max(fig_w, 1e-6)
     dpi = 150
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
     fig.patch.set_facecolor("#FFFFFF")
@@ -276,8 +282,6 @@ def render_interactive_prosody_player(
         line_spans.append((t0, t1, t1 - t0))
     max_dur = max(span[2] for span in line_spans)
 
-    x_left_margin = 0.95
-    plot_width = 10.6
     px_per_sec = plot_width / max(max_dur, 0.5)
 
     x_lim_max = x_left_margin + plot_width + 0.5
@@ -466,6 +470,9 @@ def render_interactive_prosody_player(
         for r in [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2]
     )
 
+    img_width_pct = max(100, int(round(float(x_scale) * 100)))
+    est_height = int(max(420, 1200 * aspect_ratio + 140))
+
     html = f"""
     <div id="{uid}_wrap" style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; width: 100%; border: 1px solid #DEE2E6; border-radius: 10px; padding: 12px; background: #FFF; box-sizing: border-box;">
       <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 8px;">
@@ -479,9 +486,11 @@ def render_interactive_prosody_player(
           </select>
         </label>
       </div>
-      <div style="position: relative; width: 100%; user-select: none;">
-        <img id="{uid}_img" src="data:image/png;base64,{img_b64}" style="width: 100%; display: block; border-radius: 6px;" />
-        <canvas id="{uid}_canvas" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; cursor: pointer;"></canvas>
+      <div style="width: 100%; overflow-x: auto;">
+        <div style="position: relative; width: {img_width_pct}%; user-select: none;">
+          <img id="{uid}_img" src="data:image/png;base64,{img_b64}" style="width: 100%; display: block; border-radius: 6px;" />
+          <canvas id="{uid}_canvas" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; cursor: pointer;"></canvas>
+        </div>
       </div>
     </div>
     <script>
@@ -499,14 +508,30 @@ def render_interactive_prosody_player(
         audio.playbackRate = parseFloat(rateSel.value);
       }});
 
+      function syncFrameHeight() {{
+        const wrap = document.getElementById("{uid}_wrap");
+        if (wrap && window.frameElement) {{
+          window.frameElement.style.height = (wrap.scrollHeight + 16) + "px";
+        }}
+      }}
+
       function resizeCanvas() {{
         if (!img.clientWidth || !img.clientHeight) return;
         canvas.width = img.clientWidth * window.devicePixelRatio;
         canvas.height = img.clientHeight * window.devicePixelRatio;
+        syncFrameHeight();
       }}
-      img.onload = resizeCanvas;
-      window.addEventListener("resize", resizeCanvas);
+
+      img.addEventListener("load", () => {{
+        resizeCanvas();
+        syncFrameHeight();
+      }});
+      window.addEventListener("resize", () => {{
+        resizeCanvas();
+        syncFrameHeight();
+      }});
       resizeCanvas();
+      syncFrameHeight();
 
       canvas.addEventListener("click", (e) => {{
         const rect = canvas.getBoundingClientRect();
@@ -575,13 +600,13 @@ def render_interactive_prosody_player(
     }})();
     </script>
     """
-    est_height = int(120 + row_height * n_lines * 95)
     components.html(html, height=est_height, scrolling=False)
 
 
 def main() -> None:
     st.title("🎙️ Prosody Tutor (Local)")
     st.session_state.setdefault("tutor_cache", {})
+    st.session_state.setdefault("tutor_analysis_cache", {})
     st.session_state.setdefault("tutor_active_key", "")
 
     has_g = bool(resolve_api_key("GEMINI_API_KEY"))
@@ -680,10 +705,18 @@ def main() -> None:
 
     window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
 
-    t1, t2, t3, _ = st.columns([1.0, 1.0, 1.2, 2.8])
+    t1, t2, t3, t4 = st.columns([0.9, 0.9, 1.1, 2.1])
     show_curve = t1.toggle("Curve", value=True, key="tog_curve")
     show_text = t2.toggle("Text", value=True, key="tog_text")
     show_ipa = t3.toggle("IPA symbols", value=False, key="tog_ipa")
+    x_scale = t4.slider(
+        "横スケール",
+        min_value=0.1,
+        max_value=1.0,
+        value=0.5,
+        step=0.1,
+        key="tutor_x_scale",
+    )
 
     plan = active["plan"]
     if show_ipa:
@@ -699,14 +732,24 @@ def main() -> None:
 
     if show_curve or show_text:
         try:
-            aligned_lines = align_syllables_mms_fa(window_wav, plan)
-            gated_prosody = extract_radical_prosody_gated_bytes(window_wav)
+            analysis_key = f"{st.session_state['tutor_active_key']}|{win_start:.2f}|{win_end:.2f}|{speed:.1f}"
+            cached_analysis = st.session_state["tutor_analysis_cache"].get(analysis_key)
+            if cached_analysis is None:
+                aligned_lines = align_syllables_mms_fa(window_wav, plan)
+                gated_prosody = extract_radical_prosody_gated_bytes(window_wav)
+                cached_analysis = {
+                    "aligned_lines": aligned_lines,
+                    "gated_prosody": gated_prosody,
+                }
+                st.session_state["tutor_analysis_cache"][analysis_key] = cached_analysis
+
             render_interactive_prosody_player(
                 wav_bytes=window_wav,
-                aligned_lines=aligned_lines,
-                prosody=gated_prosody,
+                aligned_lines=cached_analysis["aligned_lines"],
+                prosody=cached_analysis["gated_prosody"],
                 intent_note=plan.get("intent_note", ""),
                 wave_scale=0.42,
+                x_scale=x_scale,
                 show_curve=show_curve,
                 show_text=show_text,
                 initial_rate=speed,
