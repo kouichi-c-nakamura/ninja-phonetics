@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import wave
 from pathlib import Path
 
 from google import genai
@@ -41,6 +42,36 @@ def resolve_api_key(name: str, override: str = "") -> str:
     except Exception:
         pass
     return os.getenv(name, "").strip()
+
+
+# =====================================================================
+# WAV helpers (stdlib `wave` + numpy; no torchaudio/torchcodec I/O)
+# =====================================================================
+def pcm16_to_wav_bytes(pcm: bytes, sr: int, channels: int = 1) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)  # 16-bit
+        wf.setframerate(sr)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def wav_bytes_to_tensor(wav_bytes: bytes) -> tuple[torch.Tensor, int]:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    x = x.reshape(-1, ch).T  # (channels, samples)
+    return torch.from_numpy(x.copy()), sr
+
+
+def tensor_to_wav_bytes(waveform: torch.Tensor, sr: int) -> bytes:
+    x = np.clip(waveform.detach().cpu().numpy(), -1.0, 1.0)  # (ch, samples)
+    pcm = (x.T * 32767.0).astype(np.int16).tobytes()
+    return pcm16_to_wav_bytes(pcm, sr, channels=waveform.shape[0])
+
 
 
 # =====================================================================
@@ -121,7 +152,6 @@ def synthesize_elevenlabs_wav_bytes(
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
 
     headers = {
-        "Accept": "audio/mpeg",
         "Content-Type": "application/json",
         "xi-api-key": api_key,
     }
@@ -136,17 +166,15 @@ def synthesize_elevenlabs_wav_bytes(
         },
     }
 
-    resp = requests.post(url, json=payload, headers=headers, timeout=30)
+    resp = requests.post(
+        url,
+        json=payload,
+        headers=headers,
+        params={"output_format": "pcm_24000"},
+        timeout=30,
+    )
     resp.raise_for_status()
-
-    mp3_buf = io.BytesIO(resp.content)
-    waveform, sr = torchaudio.load(mp3_buf, format="mp3")
-    if waveform.shape[0] > 1:
-        waveform = waveform.mean(dim=0, keepdim=True)
-
-    wav_buf = io.BytesIO()
-    torchaudio.save(wav_buf, waveform, sr, format="wav")
-    return wav_buf.getvalue()
+    return pcm16_to_wav_bytes(resp.content, 24000)
 
 
 # =====================================================================
@@ -170,7 +198,7 @@ def align_syllables_mms_fa(wav_bytes: bytes, prosody_plan: dict) -> list[list[di
     device = "cuda" if torch.cuda.is_available() else "cpu"
     bundle, model, tokenizer, aligner = get_mms_fa_components(device)
 
-    waveform, sr = torchaudio.load(io.BytesIO(wav_bytes))
+    waveform, sr = wav_bytes_to_tensor(wav_bytes)
     if waveform.shape[0] > 1:
         waveform = waveform.mean(dim=0, keepdim=True)
     if sr != bundle.sample_rate:
