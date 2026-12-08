@@ -3,10 +3,12 @@ prosody_tutor_app.py: Local Streamlit App for Intonation / Prosody Coaching
 Run with: streamlit run prosody_tutor_app.py
 """
 import base64
+from datetime import date
 import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import wave
 
@@ -47,10 +49,15 @@ except ImportError:
 
 
 # =====================================================================
-# Models, Accent / Voice Catalog & Fixed Ninja Sequence
+# Models, Pricing, Accent / Voice Catalog & Fixed Ninja Sequence
 # =====================================================================
 GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
+
+# Estimated Gemini API pricing (USD per 1M tokens)
+GEMINI_INPUT_USD_PER_M = 0.30
+GEMINI_OUTPUT_USD_PER_M = 2.50
+USAGE_LOG_PATH = Path(__file__).resolve().parent / ".api_usage_log.json"
 
 VOICE_CATALOG: dict[str, dict[str, str]] = {
     "US (Conversational)": {
@@ -65,9 +72,74 @@ VOICE_CATALOG: dict[str, dict[str, str]] = {
     },
 }
 
-SPEED_OPTIONS = [round(0.5 + 0.1 * i, 1) for i in range(8)]  # 0.5 .. 1.2
 MAX_WINDOW_SEC = 30.0
-FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6] + [round(0.7 + 0.1 * i, 1) for i in range(14)]  # 0.6x x3, 0.7x..2.0x (0.1x step)
+FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6] + [round(0.7 + 0.1 * i, 1) for i in range(14)]  # 0.6x x3, 0.7x..2.0x (17 steps)
+
+COMMON_WORD_IPA_FALLBACK: dict[str, str] = {
+    "i": "/aɪ/",
+    "didn't": "/ˈdɪd.ənt/",
+    "order": "/ˈɔːr.dər/",
+    "the": "/ðiː/",
+    "spicy": "/ˈspaɪ.si/",
+    "one": "/wʌn/",
+    "asked": "/æskt/",
+    "for": "/fər/",
+    "mild": "/maɪld/",
+    "version": "/ˈvɜːr.ʒən/",
+    "of": "/əv/",
+    "to": "/tə/",
+    "a": "/ə/",
+    "an": "/ən/",
+    "and": "/ənd/",
+    "but": "/bət/",
+    "is": "/ɪz/",
+    "was": "/wʌz/",
+    "were": "/wɜːr/",
+    "have": "/həv/",
+    "has": "/həz/",
+    "had": "/həd/",
+    "in": "/ɪn/",
+    "on": "/ɑːn/",
+    "at": "/ət/",
+    "it": "/ɪt/",
+    "you": "/juː/",
+    "we": "/wiː/",
+    "they": "/ðeɪ/",
+    "he": "/hiː/",
+    "she": "/ʃiː/",
+}
+
+
+def _load_daily_gemini_usage() -> dict:
+    today_str = date.today().isoformat()
+    default_val = {
+        "date": today_str,
+        "usd": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "calls": 0,
+    }
+    if USAGE_LOG_PATH.is_file():
+        try:
+            data = json.loads(USAGE_LOG_PATH.read_text(encoding="utf-8"))
+            if data.get("date") == today_str:
+                return {**default_val, **data}
+        except Exception:
+            pass
+    return default_val
+
+
+def _record_daily_gemini_usage(usd: float, in_tok: int, out_tok: int) -> dict:
+    usage = _load_daily_gemini_usage()
+    usage["usd"] = round(float(usage["usd"]) + float(usd), 8)
+    usage["input_tokens"] = int(usage["input_tokens"]) + int(in_tok)
+    usage["output_tokens"] = int(usage["output_tokens"]) + int(out_tok)
+    usage["calls"] = int(usage["calls"]) + 1
+    try:
+        USAGE_LOG_PATH.write_text(json.dumps(usage, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return usage
 
 
 def transcribe_wav_with_whisper(wav_bytes: bytes, model_size: str = "base") -> str:
@@ -111,14 +183,14 @@ def analyze_prosody_and_ipa(
     accent_label: str,
     user_context: str = "",
     gemini_api_key: str = "",
-) -> dict:
+) -> tuple[dict, dict]:
     api_key = resolve_api_key("GEMINI_API_KEY", gemini_api_key)
     if not api_key:
         raise ValueError("GEMINI_API_KEY が見つかりません（.env / 環境変数 / 入力欄を確認してください）。")
 
     client = genai.Client(api_key=api_key)
     prompt = f"""
-    Analyze the following short English passage (1-2 sentences) for prosody coaching and key vocabulary IPA.
+    Analyze the following short English passage (1-2 sentences) for prosody coaching, word-level IPA, and key vocabulary IPA.
     Target accent for IPA: {accent_label}
     Context hint: {user_context or "Natural conversational delivery"}
     Text: "{text}"
@@ -127,7 +199,8 @@ def analyze_prosody_and_ipa(
     2. For every word on each line, split orthographic letters into syllables that join back to the exact word (keeping punctuation on the final syllable).
     3. Assign syllable stress: 2 = nuclear focus, 1 = lexical stress of content word, 0 = unstressed/reduced.
     4. Provide a 1-sentence situational intent_note.
-    5. Pick up to 5 challenging or phonetically notable words from the text and provide their IPA transcription ("ipa") and a brief Japanese/concise tip ("tip").
+    5. Provide an IPA transcription ("word_ipa") for EVERY word in the passage reflecting connected/weak/strong realization in context (e.g., "of" -> "/əv/").
+    6. Pick up to 5 challenging or phonetically notable words from the text and provide their IPA transcription ("ipa") and a brief Japanese/concise tip ("tip").
 
     Return strictly valid JSON matching:
     {{
@@ -137,6 +210,7 @@ def analyze_prosody_and_ipa(
           "words": [
             {{
               "word": "yesterday.",
+              "ipa": "/ˈjes.tər.deɪ/",
               "syllables": [
                 {{"text": "yes", "stress": 2}},
                 {{"text": "ter", "stress": 0}},
@@ -159,7 +233,19 @@ def analyze_prosody_and_ipa(
             temperature=0.1,
         ),
     )
-    return json.loads(resp.text)
+    um = getattr(resp, "usage_metadata", None)
+    in_tok = int(getattr(um, "prompt_token_count", 0) or 0)
+    cand_tok = int(getattr(um, "candidates_token_count", 0) or 0)
+    think_tok = int(getattr(um, "thoughts_token_count", 0) or 0)
+    out_tok = cand_tok + think_tok
+    usd = (in_tok / 1_000_000.0) * GEMINI_INPUT_USD_PER_M + (out_tok / 1_000_000.0) * GEMINI_OUTPUT_USD_PER_M
+
+    return json.loads(resp.text), {
+        "model": GEMINI_MODEL_ID,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "usd": usd,
+    }
 
 
 def synthesize_with_voice_id(
@@ -227,11 +313,10 @@ def uploaded_audio_to_wav_bytes(uploaded_file) -> bytes:
     return tensor_to_wav_bytes(waveform, sr)
 
 
-def adjust_speed_and_slice_wav(
+def slice_wav_window(
     wav_bytes: bytes,
     start_sec: float,
     end_sec: float,
-    speed: float,
 ) -> bytes:
     waveform, sr = wav_bytes_to_tensor(wav_bytes)
     if waveform.shape[0] > 1:
@@ -244,9 +329,7 @@ def adjust_speed_and_slice_wav(
         e = s + MAX_WINDOW_SEC
 
     seg = waveform[:, int(s * sr) : int(e * sr)]
-    target_sr = max(1000, int(round(sr * speed)))
-    stretched = torchaudio.functional.resample(seg, orig_freq=target_sr, new_freq=sr)
-    return tensor_to_wav_bytes(stretched, sr)
+    return tensor_to_wav_bytes(seg, sr)
 
 
 def get_wav_duration(wav_bytes: bytes) -> float:
@@ -260,10 +343,6 @@ def render_overview_soundwave_svg(
     win_end: float,
     height_px: int = 68,
 ) -> None:
-    """
-    Renders the full-audio overview waveform as crisp SVG on a dark background
-    with a light-blue selection band and vertical cursor bars synced to (win_start, win_end).
-    """
     waveform, sr = wav_bytes_to_tensor(wav_bytes)
     mono = waveform.mean(dim=0).numpy()
     dur = max(len(mono) / max(sr, 1), 1e-3)
@@ -294,16 +373,11 @@ def render_overview_soundwave_svg(
     svg_html = f"""
     <div style="width:100%;background:#111827;border:1px solid #334155;border-radius:8px;padding:4px 8px;box-sizing:border-box;margin:4px 0 6px 0;">
       <svg viewBox="0 0 {vb_w} {vb_h}" preserveAspectRatio="none" style="width:100%;height:{vb_h}px;display:block;background:#111827;border-radius:4px;">
-        <!-- Dimmed regions outside selected window -->
         <rect x="0" y="0" width="{x0:.1f}" height="{vb_h}" fill="#030712" fill-opacity="0.65"/>
         <rect x="{x1:.1f}" y="0" width="{max(0.0, vb_w - x1):.1f}" height="{vb_h}" fill="#030712" fill-opacity="0.65"/>
-        <!-- Light-blue selected window highlight -->
         <rect x="{x0:.1f}" y="0" width="{sel_w:.1f}" height="{vb_h}" fill="#38BDF8" fill-opacity="0.18"/>
-        <!-- Zero baseline -->
         <line x1="0" y1="{mid_y:.1f}" x2="{vb_w}" y2="{mid_y:.1f}" stroke="#334155" stroke-width="1"/>
-        <!-- Crisp vector waveform -->
         <path d="{d_wave}" fill="none" stroke="#2DD4BF" stroke-width="0.95" stroke-opacity="0.9"/>
-        <!-- Light-blue vertical boundary bars synced to range slider -->
         <line x1="{x0:.1f}" y1="0" x2="{x0:.1f}" y2="{vb_h}" stroke="#38BDF8" stroke-width="2.6"/>
         <line x1="{x1:.1f}" y1="0" x2="{x1:.1f}" y2="{vb_h}" stroke="#38BDF8" stroke-width="2.6"/>
         <circle cx="{x0:.1f}" cy="6" r="3.5" fill="#38BDF8"/>
@@ -352,6 +426,7 @@ def refine_word_boundaries_by_energy(
 
             new_words.append({
                 "word": w["word"],
+                "ipa": w.get("ipa", ""),
                 "start": float(new_t0),
                 "end": float(new_t1),
                 "syllables": new_syls,
@@ -388,6 +463,19 @@ def regroup_lines_by_max_duration(
     return grouped
 
 
+def _resolve_word_ipa(word_item: dict, key_ipa_map: dict[str, str]) -> str:
+    direct = str(word_item.get("ipa") or "").strip()
+    if direct:
+        return direct if direct.startswith("/") else f"/{direct}/"
+    cleaned = re.sub(r"^[^\w']+|[^\w']+$", "", str(word_item.get("word") or "")).lower()
+    if cleaned in key_ipa_map:
+        val = key_ipa_map[cleaned]
+        return val if val.startswith("/") else f"/{val}/"
+    if cleaned in COMMON_WORD_IPA_FALLBACK:
+        return COMMON_WORD_IPA_FALLBACK[cleaned]
+    return f"/{cleaned}/" if cleaned else ""
+
+
 def _svg_escape(s: str) -> str:
     return (
         str(s)
@@ -409,10 +497,6 @@ def build_svg_prosody_html(
     pitch_y_scale: float = 1.0,
     wave_y_scale: float = 1.5,
     font_px: int = 26,
-    show_pitch: bool = True,
-    show_wave: bool = True,
-    show_text: bool = True,
-    show_ipa: bool = False,
     ninja_sequence: list[float] | None = None,
     standalone_page: bool = False,
 ) -> str:
@@ -420,6 +504,14 @@ def build_svg_prosody_html(
     valid_lines = [lw for lw in snapped_lines if lw]
     n_lines = max(1, len(valid_lines))
     seq = ninja_sequence if ninja_sequence else FIXED_NINJA_SEQUENCE
+
+    key_ipa_map: dict[str, str] = {}
+    if key_ipa:
+        for item in key_ipa:
+            w_key = re.sub(r"^[^\w']+|[^\w']+$", "", str(item.get("word") or "")).lower()
+            ipa_val = str(item.get("ipa") or "").strip()
+            if w_key and ipa_val:
+                key_ipa_map[w_key] = ipa_val
 
     line_spans = []
     for lw in valid_lines:
@@ -434,13 +526,13 @@ def build_svg_prosody_html(
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    has_scope_lane = bool(show_pitch or show_wave)
     y_span = 110.0 * float(pitch_y_scale)
     wave_amp_px = 58.0 * float(wave_y_scale)
-    text_block_h = (font_px * 2.35 + 16.0) if show_text else 12.0
-    row_h = (y_span + text_block_h + 34.0) if has_scope_lane else (text_block_h + 30.0)
-    top_pad = 44.0 if (title_text or (intent_note and show_text)) else 14.0
-    vb_h = int(round(top_pad + row_h * n_lines + 16.0))
+    ipa_sub_px = max(11.0, font_px * 0.56)
+    text_block_h = (font_px * 2.35 + ipa_sub_px * 2.4 + 22.0)
+    row_h = y_span + text_block_h + 36.0
+    top_pad = 44.0 if (title_text or intent_note) else 14.0
+    vb_h = int(round(top_pad + row_h * n_lines + 18.0))
 
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
@@ -458,7 +550,7 @@ def build_svg_prosody_html(
         svg_parts.append(
             f'<text x="{left_m}" y="16" font-size="12" font-weight="600" fill="#495057">{_svg_escape(title_text)}</text>'
         )
-    if intent_note and show_text:
+    if intent_note:
         svg_parts.append(
             f'<text class="text-layer" x="{left_m}" y="32" font-size="11.5" font-style="italic" fill="#1E8494">'
             f'Intent: {_svg_escape(intent_note)}</text>'
@@ -466,27 +558,29 @@ def build_svg_prosody_html(
 
     for l_idx, (line_words, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
         y_base = top_pad + l_idx * row_h
-        y_floor = (y_base + y_span + 14.0) if has_scope_lane else (y_base + 18.0)
+        y_floor = y_base + y_span + 14.0
         y_text_top_row = y_floor + font_px + 8.0
-        y_text_bot_row = y_text_top_row + font_px * 1.18
+        y_text_bot_row = y_text_top_row + font_px * 1.18 + ipa_sub_px * 1.15
+        y_ipa_top_row = y_text_top_row + ipa_sub_px + 3.0
+        y_ipa_bot_row = y_text_bot_row + ipa_sub_px + 3.0
 
         def t_to_x(t_val: float, _t0: float = t_start) -> float:
             return left_m + (t_val - _t0) * px_per_sec
 
         x0 = t_to_x(t_start)
         x1 = t_to_x(t_end)
-        badge_y = (y_floor - y_span * 0.45) if has_scope_lane else (y_base + row_h * 0.45)
+        badge_y = y_floor - y_span * 0.45
 
         svg_parts.append(
             f'<circle cx="20" cy="{badge_y:.1f}" r="11" fill="#1E8494"/>'
             f'<text x="20" y="{badge_y + 0.5:.1f}" font-size="11" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">{l_idx + 1}</text>'
         )
 
-        box_top = (y_floor - y_span - 8.0) if has_scope_lane else (y_base + 6.0)
-        box_bot = (y_text_bot_row + 8.0) if show_text else (y_floor + 8.0)
+        box_top = y_floor - y_span - 8.0
+        box_bot = y_ipa_bot_row + 8.0
         focus_intervals: list[tuple[float, float]] = []
 
-        # 1. Background: Word boundary boxes drawn FIRST
+        # 1. Background word boxes
         for w_i, w_item in enumerate(line_words):
             wx0 = t_to_x(float(w_item["start"]))
             wx1 = t_to_x(float(w_item["end"]))
@@ -505,30 +599,26 @@ def build_svg_prosody_html(
                 f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="0.9" fill-opacity="0.82" style="cursor:pointer;"/>'
             )
 
-        # 2. Midground: Horizontal reference lines drawn ABOVE word boxes
-        if has_scope_lane:
-            y_top = y_floor - y_span
-            y_mid = y_floor - y_span * norm_mid
-            y_flat_zero = y_floor - y_span * 0.5
-            pitch_disp = "inline" if show_pitch else "none"
-            flat_disp = "inline" if (not show_pitch and show_wave) else "none"
+        # 2. Midground horizontal reference lines
+        y_top = y_floor - y_span
+        y_mid = y_floor - y_span * norm_mid
+        y_flat_zero = y_floor - y_span * 0.5
+        svg_parts.append(
+            f'<g class="pitch-ref-layer">'
+            f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#CED4DA" stroke-width="1.0" stroke-dasharray="2,3"/>'
+            f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
+            f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CED4DA" stroke-width="1.1"/>'
+            f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#495057" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+            f'</g>'
+            f'<g class="flat-ref-layer" style="display:none;">'
+            f'<line x1="{x0:.1f}" y1="{y_flat_zero:.1f}" x2="{x1:.1f}" y2="{y_flat_zero:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
+            f'<text x="{x0 - 6:.1f}" y="{y_flat_zero:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">0</text>'
+            f'</g>'
+        )
 
-            svg_parts.append(
-                f'<g class="pitch-ref-layer" style="display:{pitch_disp};">'
-                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#CED4DA" stroke-width="1.0" stroke-dasharray="2,3"/>'
-                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
-                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CED4DA" stroke-width="1.1"/>'
-                f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
-                f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#495057" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
-                f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
-                f'</g>'
-                f'<g class="flat-ref-layer" style="display:{flat_disp};">'
-                f'<line x1="{x0:.1f}" y1="{y_flat_zero:.1f}" x2="{x1:.1f}" y2="{y_flat_zero:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
-                f'<text x="{x0 - 6:.1f}" y="{y_flat_zero:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">0</text>'
-                f'</g>'
-            )
-
-        # 3. Foreground: Word labels + Soundwave + Pitch curve
+        # 3. Foreground words + per-word IPA below each word
         tier_right_x = [-1e9, -1e9]
         for w_item in line_words:
             wx0 = t_to_x(float(w_item["start"]))
@@ -538,31 +628,39 @@ def build_svg_prosody_html(
             has_nuc = any(s.get("stress") == 2 for s in syls)
             has_lex = any(s.get("stress") == 1 for s in syls)
 
-            if show_text:
-                w_text = w_item["word"]
-                w_color = "#F26419" if has_nuc else ("#2B2D42" if has_lex else "#6C757D")
-                w_weight = "700" if (has_nuc or has_lex) else "400"
-                w_size = float(font_px) + (2.0 if has_nuc else 0.0)
+            w_text = w_item["word"]
+            w_ipa = _resolve_word_ipa(w_item, key_ipa_map)
+            w_color = "#F26419" if has_nuc else ("#2B2D42" if has_lex else "#6C757D")
+            w_weight = "700" if (has_nuc or has_lex) else "400"
+            w_size = float(font_px) + (2.0 if has_nuc else 0.0)
 
-                est_half_w = 0.5 * len(w_text) * (w_size * 0.58) + 5.0
-                left_edge = wx_mid - est_half_w
-                right_edge = wx_mid + est_half_w
+            span_chars = max(len(w_text), int(round(len(w_ipa) * 0.85)))
+            est_half_w = 0.5 * span_chars * (w_size * 0.58) + 6.0
+            left_edge = wx_mid - est_half_w
+            right_edge = wx_mid + est_half_w
 
-                if left_edge > tier_right_x[0]:
-                    chosen_tier = 0
-                elif left_edge > tier_right_x[1]:
-                    chosen_tier = 1
-                else:
-                    chosen_tier = 0 if tier_right_x[0] <= tier_right_x[1] else 1
+            if left_edge > tier_right_x[0]:
+                chosen_tier = 0
+            elif left_edge > tier_right_x[1]:
+                chosen_tier = 1
+            else:
+                chosen_tier = 0 if tier_right_x[0] <= tier_right_x[1] else 1
 
-                tier_right_x[chosen_tier] = right_edge
-                y_word = y_text_top_row if chosen_tier == 0 else y_text_bot_row
+            tier_right_x[chosen_tier] = right_edge
+            y_word = y_text_top_row if chosen_tier == 0 else y_text_bot_row
+            y_ipa = y_ipa_top_row if chosen_tier == 0 else y_ipa_bot_row
 
+            svg_parts.append(
+                f'<text class="word-label text-layer" data-t0="{float(w_item["start"]):.4f}" data-t1="{float(w_item["end"]):.4f}" '
+                f'x="{wx_mid:.1f}" y="{y_word:.1f}" font-size="{w_size:.1f}" font-weight="{w_weight}" '
+                f'fill="{w_color}" text-anchor="middle" dominant-baseline="auto" style="cursor:pointer;">'
+                f'{_svg_escape(w_text)}</text>'
+            )
+            if w_ipa:
                 svg_parts.append(
-                    f'<text class="word-label text-layer" data-t0="{float(w_item["start"]):.4f}" data-t1="{float(w_item["end"]):.4f}" '
-                    f'x="{wx_mid:.1f}" y="{y_word:.1f}" font-size="{w_size:.1f}" font-weight="{w_weight}" '
-                    f'fill="{w_color}" text-anchor="middle" dominant-baseline="auto" style="cursor:pointer;">'
-                    f'{_svg_escape(w_text)}</text>'
+                    f'<text class="word-ipa ipa-layer" x="{wx_mid:.1f}" y="{y_ipa:.1f}" '
+                    f'font-size="{ipa_sub_px:.1f}" font-weight="500" fill="#0F766E" '
+                    f'text-anchor="middle" dominant-baseline="auto">{_svg_escape(w_ipa)}</text>'
                 )
 
             js_words.append({
@@ -574,63 +672,59 @@ def build_svg_prosody_html(
                 "y1": float(box_bot),
             })
 
-        if has_scope_lane:
-            w_mask = (s_times >= t_start) & (s_times <= t_end)
-            if np.sum(w_mask) > 10:
-                wt = s_times[w_mask]
-                wa = s_amps[w_mask]
-                step = max(1, len(wt) // 5000)
-                wt_s = wt[::step]
-                wa_s = wa[::step]
-                p_at_w = np.interp(wt_s, p_times, p_norm)
-                wx_s = left_m + (wt_s - t_start) * px_per_sec
+        # 4. Soundwave & Pitch curve
+        w_mask = (s_times >= t_start) & (s_times <= t_end)
+        if np.sum(w_mask) > 10:
+            wt = s_times[w_mask]
+            wa = s_amps[w_mask]
+            step = max(1, len(wt) // 5000)
+            wt_s = wt[::step]
+            wa_s = wa[::step]
+            p_at_w = np.interp(wt_s, p_times, p_norm)
+            wx_s = left_m + (wt_s - t_start) * px_per_sec
 
-                wy_pitch_mod = (y_floor - y_span * p_at_w) - wave_amp_px * wa_s
-                y_flat_center = y_floor - y_span * 0.5
-                wy_flat = y_flat_center - wave_amp_px * wa_s
+            wy_pitch_mod = (y_floor - y_span * p_at_w) - wave_amp_px * wa_s
+            wy_flat = y_flat_zero - wave_amp_px * wa_s
 
-                d_wave_mod = " ".join(
-                    f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_pitch_mod[k]:.1f}"
-                    for k in range(len(wx_s))
+            d_wave_mod = " ".join(
+                f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_pitch_mod[k]:.1f}"
+                for k in range(len(wx_s))
+            )
+            d_wave_flat = " ".join(
+                f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_flat[k]:.1f}"
+                for k in range(len(wx_s))
+            )
+            svg_parts.append(
+                f'<path class="wave-mod-layer" d="{d_wave_mod}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62"/>'
+                f'<path class="wave-flat-layer" d="{d_wave_flat}" fill="none" stroke="#1E8494" stroke-width="0.85" stroke-opacity="0.78" style="display:none;"/>'
+            )
+
+        p_mask = (p_times >= t_start) & (p_times <= t_end)
+        if np.sum(p_mask) > 2:
+            pt_s = p_times[p_mask]
+            px_s = left_m + (pt_s - t_start) * px_per_sec
+            py_s = y_floor - y_span * p_norm[p_mask]
+            pv_s = p_voiced[p_mask]
+
+            pitch_segs = ['<g class="pitch-curve-layer">']
+            for k in range(len(pt_s) - 1):
+                tm = 0.5 * (pt_s[k] + pt_s[k + 1])
+                is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
+                col = "#F26419" if is_nuc else "#1E8494"
+                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
+                pitch_segs.append(
+                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                    f'stroke="{col}" stroke-width="2.2" stroke-linecap="round"{dash}/>'
                 )
-                d_wave_flat = " ".join(
-                    f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_flat[k]:.1f}"
-                    for k in range(len(wx_s))
-                )
-                mod_disp = "inline" if (show_wave and show_pitch) else "none"
-                flat_w_disp = "inline" if (show_wave and not show_pitch) else "none"
-                svg_parts.append(
-                    f'<path class="wave-mod-layer" d="{d_wave_mod}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62" style="display:{mod_disp};"/>'
-                    f'<path class="wave-flat-layer" d="{d_wave_flat}" fill="none" stroke="#1E8494" stroke-width="0.85" stroke-opacity="0.78" style="display:{flat_w_disp};"/>'
-                )
+            pitch_segs.append("</g>")
+            svg_parts.append("".join(pitch_segs))
 
-            p_mask = (p_times >= t_start) & (p_times <= t_end)
-            if np.sum(p_mask) > 2:
-                pt_s = p_times[p_mask]
-                px_s = left_m + (pt_s - t_start) * px_per_sec
-                py_s = y_floor - y_span * p_norm[p_mask]
-                pv_s = p_voiced[p_mask]
-                pitch_g_disp = "inline" if show_pitch else "none"
-
-                pitch_segs = [f'<g class="pitch-curve-layer" style="display:{pitch_g_disp};">']
-                for k in range(len(pt_s) - 1):
-                    tm = 0.5 * (pt_s[k] + pt_s[k + 1])
-                    is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
-                    col = "#F26419" if is_nuc else "#1E8494"
-                    dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
-                    pitch_segs.append(
-                        f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
-                        f'stroke="{col}" stroke-width="2.2" stroke-linecap="round"{dash}/>'
-                    )
-                pitch_segs.append("</g>")
-                svg_parts.append("".join(pitch_segs))
-
+        # 5. Playhead line & dot
         p_mask = (p_times >= t_start) & (p_times <= t_end)
         if np.sum(p_mask) > 1:
             pt_s = p_times[p_mask]
             px_s = left_m + (pt_s - t_start) * px_per_sec
             py_s = y_floor - y_span * p_norm[p_mask]
-            y_flat_center = y_floor - y_span * 0.5
             svg_parts.append(
                 f'<line id="ph_line_{l_idx}" x1="{x0:.1f}" y1="{box_top:.1f}" x2="{x0:.1f}" y2="{box_bot:.1f}" '
                 f'stroke="#D90429" stroke-width="1.4" stroke-opacity="0.55" visibility="hidden"/>'
@@ -644,23 +738,25 @@ def build_svg_prosody_html(
                 "ts": [round(float(v), 4) for v in pt_s],
                 "xs": [round(float(v), 2) for v in px_s],
                 "ys": [round(float(v), 2) for v in py_s],
-                "y_flat": round(float(y_flat_center), 2),
+                "y_flat": round(float(y_flat_zero), 2),
             })
 
     b64_wav = base64.b64encode(wav_bytes).decode("ascii")
-    ipa_block = ""
+
     if key_ipa:
         cards = "".join(
-            f"<div class='ipa-card'><b>{_svg_escape(it.get('word', ''))}</b> "
+            f"<div class='words-card'><b>{_svg_escape(it.get('word', ''))}</b> "
             f"<code>{_svg_escape(it.get('ipa', ''))}</code>"
-            f"<div class='ipa-tip'>{_svg_escape(it.get('tip', ''))}</div></div>"
+            f"<div class='words-tip'>{_svg_escape(it.get('tip', ''))}</div></div>"
             for it in key_ipa
         )
-        ipa_disp = "block" if show_ipa else "none"
-        ipa_block = (
-            f"<div id='pt_ipa_wrap' class='ipa-wrap text-layer' style='display:{ipa_disp};'>"
-            f"<div class='ipa-title'>Key Vocabulary IPA</div><div class='ipa-grid'>{cards}</div></div>"
-        )
+    else:
+        cards = "<div class='words-card'><span class='words-tip'>Key pronunciation points were not listed for this clip.</span></div>"
+
+    words_panel_html = (
+        f"<div id='pt_words_wrap' class='words-wrap' style='display:none;'>"
+        f"<div class='words-title'>Pronunciation Focus Words</div><div class='words-grid'>{cards}</div></div>"
+    )
 
     svg_css_width = f"{max(20, int(round(float(x_scale) * 100)))}%"
     svg_markup = (
@@ -670,36 +766,60 @@ def build_svg_prosody_html(
         + "</svg>"
     )
 
-    chk_pitch = "checked" if show_pitch else ""
-    chk_wave = "checked" if show_wave else ""
-    chk_text = "checked" if show_text else ""
-    seq_label = f"{seq[0]:.1f}x×3 → {seq[3]:.1f}x..{seq[-1]:.1f}x ({len(seq)} steps)"
+    ninja_hover = "Ninja Sequence: " + " → ".join(f"{r:.1f}x" for r in seq) + f" ({len(seq)} steps · 1.0x+ hides text)"
 
     body_html = f"""
     <div class="pt-card">
-      <div class="pt-controls">
-        <audio id="pt_audio" controls src="data:audio/wav;base64,{b64_wav}"></audio>
-        <button id="pt_ninja_btn" type="button" class="ninja-btn">🥷 Play Ninja</button>
-        <span id="pt_ninja_status" class="ninja-status">Ready ({seq_label})</span>
+      <audio id="pt_audio" preload="metadata" src="data:audio/wav;base64,{b64_wav}"></audio>
+
+      <div class="pt-bar-top">
+        <button id="pt_play_btn" type="button" class="ctrl-btn primary-btn">▶ Play</button>
+        <input id="pt_seek" type="range" min="0" max="1000" value="0" class="seek-slider" aria-label="Seek"/>
+        <span id="pt_time" class="time-readout">0.0s / 0.0s</span>
+        <label class="vol-box" title="Volume">
+          <span>Vol</span>
+          <input id="pt_vol" type="range" min="0" max="1" step="0.02" value="1" class="vol-slider"/>
+        </label>
+        <button id="pt_ninja_btn" type="button" class="ctrl-btn ninja-btn" title="{_svg_escape(ninja_hover)}">🥷 Play Ninja</button>
+        <button id="pt_loop_btn" type="button" class="ctrl-btn loop-btn" title="Infinite Loop / Stop">∞ Loop</button>
       </div>
-      <div class="pt-toggles">
-        <label><input type="checkbox" id="chk_pitch" {chk_pitch}> Pitch</label>
-        <label><input type="checkbox" id="chk_wave" {chk_wave}> Soundwave</label>
-        <label><input type="checkbox" id="chk_text" {chk_text}> Text</label>
+
+      <div class="pt-bar-sub">
+        <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
+        <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
+        <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
+        <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
+        <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
+        <label class="speed-box">
+          <span>Speed</span>
+          <input id="pt_speed" type="range" min="0.5" max="2.0" step="0.1" value="1.0" class="speed-slider"/>
+          <span id="pt_speed_val" class="speed-val">1.0x</span>
+        </label>
       </div>
+
       <div class="pt-svg-stage">{svg_markup}</div>
-      {ipa_block}
+      {words_panel_html}
     </div>
     <script>
     (() => {{
       const audio = document.getElementById("pt_audio");
       const svg = document.getElementById("pt_svg");
+      const playBtn = document.getElementById("pt_play_btn");
+      const seekEl = document.getElementById("pt_seek");
+      const timeEl = document.getElementById("pt_time");
+      const volEl = document.getElementById("pt_vol");
       const ninjaBtn = document.getElementById("pt_ninja_btn");
-      const ninjaStatus = document.getElementById("pt_ninja_status");
+      const loopBtn = document.getElementById("pt_loop_btn");
+
       const chkPitch = document.getElementById("chk_pitch");
       const chkWave = document.getElementById("chk_wave");
       const chkText = document.getElementById("chk_text");
-      const ipaWrap = document.getElementById("pt_ipa_wrap");
+      const chkIpa = document.getElementById("chk_ipa");
+      const chkWords = document.getElementById("chk_words");
+
+      const speedEl = document.getElementById("pt_speed");
+      const speedValEl = document.getElementById("pt_speed_val");
+      const wordsWrap = document.getElementById("pt_words_wrap");
 
       const LINES = {json.dumps(js_lines)};
       const WORDS = {json.dumps(js_words)};
@@ -707,12 +827,31 @@ def build_svg_prosody_html(
 
       let ninjaActive = false;
       let ninjaStep = 0;
-      let userTextPref = chkText ? chkText.checked : true;
+      let loopActive = false;
+      let userTextPref = true;
+
+      function syncTogglePills() {{
+        const pairs = [
+          [chkPitch, document.getElementById("lbl_pitch")],
+          [chkWave, document.getElementById("lbl_wave")],
+          [chkText, document.getElementById("lbl_text")],
+          [chkIpa, document.getElementById("lbl_ipa")],
+          [chkWords, document.getElementById("lbl_words")],
+        ];
+        pairs.forEach(([chk, lbl]) => {{
+          if (!chk || !lbl) return;
+          if (chk.checked) lbl.classList.add("active");
+          else lbl.classList.remove("active");
+        }});
+      }}
 
       function applyLayerVisibility() {{
-        const pOn = chkPitch ? chkPitch.checked : true;
-        const wOn = chkWave ? chkWave.checked : true;
-        const tOn = chkText ? chkText.checked : true;
+        syncTogglePills();
+        const pOn = chkPitch.checked;
+        const wOn = chkWave.checked;
+        const tOn = chkText.checked;
+        const iOn = chkIpa.checked;
+        const woOn = chkWords.checked;
 
         svg.querySelectorAll(".pitch-curve-layer, .pitch-ref-layer").forEach(el => {{
           el.style.display = pOn ? "inline" : "none";
@@ -729,56 +868,86 @@ def build_svg_prosody_html(
         svg.querySelectorAll(".text-layer").forEach(el => {{
           el.style.display = tOn ? "inline" : "none";
         }});
-        if (ipaWrap) {{
-          ipaWrap.style.display = (tOn && {json.dumps(bool(show_ipa))}) ? "block" : "none";
+        svg.querySelectorAll(".ipa-layer").forEach(el => {{
+          el.style.display = (tOn && iOn) ? "inline" : "none";
+        }});
+        if (wordsWrap) {{
+          wordsWrap.style.display = woOn ? "block" : "none";
         }}
       }}
 
-      if (chkPitch) chkPitch.addEventListener("change", applyLayerVisibility);
-      if (chkWave) chkWave.addEventListener("change", applyLayerVisibility);
-      if (chkText) chkText.addEventListener("change", () => {{
-        userTextPref = chkText.checked;
-        applyLayerVisibility();
+      [chkPitch, chkWave, chkIpa, chkWords].forEach(el => {{
+        if (el) el.addEventListener("change", applyLayerVisibility);
+      }});
+      if (chkText) {{
+        chkText.addEventListener("change", () => {{
+          userTextPref = chkText.checked;
+          applyLayerVisibility();
+        }});
+      }}
+
+      function getManualSpeed() {{
+        return parseFloat(speedEl.value || "1.0") || 1.0;
+      }}
+
+      speedEl.addEventListener("input", () => {{
+        const r = getManualSpeed();
+        speedValEl.textContent = `${{r.toFixed(1)}}x`;
+        if (!ninjaActive) {{
+          audio.playbackRate = r;
+        }}
       }});
 
-      function stopNinja(statusMsg) {{
+      volEl.addEventListener("input", () => {{
+        audio.volume = parseFloat(volEl.value || "1.0");
+      }});
+
+      function stopNinja() {{
         ninjaActive = false;
         ninjaBtn.textContent = "🥷 Play Ninja";
         ninjaBtn.classList.remove("active");
-        audio.playbackRate = 1.0;
-        if (chkText) {{
-          chkText.checked = userTextPref;
-          applyLayerVisibility();
+        audio.playbackRate = getManualSpeed();
+        chkText.checked = userTextPref;
+        applyLayerVisibility();
+      }}
+
+      function setLoopState(enabled) {{
+        loopActive = enabled;
+        if (loopActive) {{
+          loopBtn.textContent = "⏹ Stop Loop";
+          loopBtn.classList.add("active");
+        }} else {{
+          loopBtn.textContent = "∞ Loop";
+          loopBtn.classList.remove("active");
         }}
-        if (statusMsg) ninjaStatus.textContent = statusMsg;
       }}
 
       function runNinjaStep(idx) {{
         if (!ninjaActive) return;
         if (idx >= NINJA_SEQ.length) {{
-          stopNinja("✅ Ninja Complete!");
+          stopNinja();
+          playBtn.textContent = "▶ Play";
           return;
         }}
         ninjaStep = idx;
         const rate = NINJA_SEQ[idx];
-        const hideSub = rate >= 1.0;
-        if (chkText) {{
-          chkText.checked = hideSub ? false : userTextPref;
-          applyLayerVisibility();
-        }}
-        ninjaStatus.textContent = `Step ${{idx + 1}}/${{NINJA_SEQ.length}} · ${{rate.toFixed(1)}}x · ${{hideSub ? "Subtitles OFF" : "Subtitles ON"}}`;
+        chkText.checked = rate >= 1.0 ? false : userTextPref;
+        applyLayerVisibility();
         audio.playbackRate = rate;
         audio.currentTime = 0;
         audio.play();
+        playBtn.textContent = "⏸ Pause";
         requestAnimationFrame(syncVisuals);
       }}
 
       ninjaBtn.addEventListener("click", () => {{
         if (ninjaActive) {{
           audio.pause();
-          stopNinja("Stopped");
+          stopNinja();
+          playBtn.textContent = "▶ Play";
         }} else {{
-          userTextPref = chkText ? chkText.checked : true;
+          setLoopState(false);
+          userTextPref = chkText.checked;
           ninjaActive = true;
           ninjaBtn.textContent = "⏹ Stop Ninja";
           ninjaBtn.classList.add("active");
@@ -786,10 +955,59 @@ def build_svg_prosody_html(
         }}
       }});
 
+      loopBtn.addEventListener("click", () => {{
+        if (loopActive) {{
+          setLoopState(false);
+          audio.pause();
+          playBtn.textContent = "▶ Play";
+        }} else {{
+          if (ninjaActive) stopNinja();
+          setLoopState(true);
+          audio.playbackRate = getManualSpeed();
+          audio.currentTime = 0;
+          audio.play();
+          playBtn.textContent = "⏸ Pause";
+          requestAnimationFrame(syncVisuals);
+        }}
+      }});
+
+      playBtn.addEventListener("click", () => {{
+        if (audio.paused) {{
+          if (!ninjaActive) {{
+            audio.playbackRate = getManualSpeed();
+          }}
+          audio.play();
+          playBtn.textContent = "⏸ Pause";
+          requestAnimationFrame(syncVisuals);
+        }} else {{
+          audio.pause();
+          if (ninjaActive) stopNinja();
+          playBtn.textContent = "▶ Play";
+        }}
+      }});
+
+      seekEl.addEventListener("input", () => {{
+        const dur = audio.duration || 0;
+        if (dur > 0) {{
+          audio.currentTime = (parseFloat(seekEl.value) / 1000) * dur;
+          syncVisuals();
+        }}
+      }});
+
       audio.addEventListener("ended", () => {{
         if (ninjaActive) {{
-          setTimeout(() => runNinjaStep(ninjaStep + 1), 350);
+          setTimeout(() => runNinjaStep(ninjaStep + 1), 300);
+          return;
         }}
+        if (loopActive) {{
+          audio.playbackRate = getManualSpeed();
+          audio.currentTime = 0;
+          audio.play();
+          playBtn.textContent = "⏸ Pause";
+          requestAnimationFrame(syncVisuals);
+          return;
+        }}
+        playBtn.textContent = "▶ Play";
       }});
 
       function interpXY(line, t) {{
@@ -811,7 +1029,13 @@ def build_svg_prosody_html(
 
       function syncVisuals() {{
         const t = audio.currentTime || 0;
-        const pOn = chkPitch ? chkPitch.checked : true;
+        const dur = audio.duration || 0;
+        if (dur > 0) {{
+          seekEl.value = String(Math.round((t / dur) * 1000));
+        }}
+        timeEl.textContent = `${{t.toFixed(1)}}s / ${{dur.toFixed(1)}}s`;
+
+        const pOn = chkPitch.checked;
         LINES.forEach(ln => {{
           const lineEl = document.getElementById("ph_line_" + ln.idx);
           const dotEl = document.getElementById("ph_dot_" + ln.idx);
@@ -856,16 +1080,18 @@ def build_svg_prosody_html(
         const loc = pt.matrixTransform(ctm.inverse());
         for (const w of WORDS) {{
           if (loc.x >= w.x0 && loc.x <= w.x1 && loc.y >= w.y0 && loc.y <= w.y1) {{
-            if (ninjaActive) stopNinja("Ready");
+            if (ninjaActive) stopNinja();
+            audio.playbackRate = getManualSpeed();
             audio.currentTime = Math.max(0, w.t0 - 0.02);
             audio.play();
+            playBtn.textContent = "⏸ Pause";
             requestAnimationFrame(syncVisuals);
             return;
           }}
         }}
       }});
 
-      ["play", "timeupdate", "seeked", "pause", "ended"].forEach(evName => {{
+      ["play", "timeupdate", "seeked", "pause", "loadedmetadata"].forEach(evName => {{
         audio.addEventListener(evName, syncVisuals);
       }});
       applyLayerVisibility();
@@ -876,21 +1102,36 @@ def build_svg_prosody_html(
 
     style_css = """
     <style>
-      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 6px; background: #f8f9fa; }
-      .pt-card { background: #ffffff; border: 1px solid #dee2e6; border-radius: 8px; padding: 10px; }
-      .pt-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 6px; }
-      .pt-controls audio { flex: 1 1 260px; height: 34px; }
-      .ninja-btn { padding: 6px 14px; border-radius: 6px; border: 1px solid #1E8494; background: #1E8494; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
-      .ninja-btn.active { background: #D90429; border-color: #D90429; }
-      .ninja-status { font-size: 12px; color: #495057; font-weight: 500; }
-      .pt-toggles { display: flex; gap: 14px; font-size: 12px; color: #495057; margin-bottom: 6px; }
-      .pt-toggles label { cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 6px; background: #0f172a; }
+      .pt-card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px; box-sizing: border-box; }
+      .pt-bar-top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 8px; }
+      .ctrl-btn { padding: 6px 12px; border-radius: 7px; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; font-weight: 600; font-size: 13px; cursor: pointer; transition: all 0.15s ease; }
+      .ctrl-btn:hover { background: #f1f5f9; }
+      .primary-btn { background: #0f172a; border-color: #0f172a; color: #ffffff; min-width: 82px; }
+      .primary-btn:hover { background: #1e293b; }
+      .ninja-btn { background: #0e7490; border-color: #0e7490; color: #ffffff; }
+      .ninja-btn:hover { background: #155e75; }
+      .ninja-btn.active { background: #dc2626; border-color: #dc2626; }
+      .loop-btn.active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
+      .seek-slider { flex: 1 1 160px; accent-color: #0e7490; cursor: pointer; }
+      .time-readout { font-size: 12px; font-variant-numeric: tabular-nums; color: #334155; min-width: 78px; text-align: right; }
+      .vol-box { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: #334155; }
+      .vol-slider { width: 68px; accent-color: #475569; cursor: pointer; }
+
+      .pt-bar-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 10px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 10px; }
+      .pill-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; border: 1px solid #cbd5e1; background: #ffffff; color: #475569; font-size: 12.5px; font-weight: 600; cursor: pointer; user-select: none; transition: all 0.15s ease; }
+      .pill-toggle input { display: none; }
+      .pill-toggle.active { background: #e0f2fe; border-color: #0284c7; color: #0369a1; box-shadow: 0 1px 2px rgba(2,132,199,0.12); }
+      .speed-box { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: #334155; }
+      .speed-slider { width: 105px; accent-color: #0284c7; cursor: pointer; }
+      .speed-val { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; color: #0369a1; }
+
       .pt-svg-stage { width: 100%; overflow-x: auto; }
-      .ipa-wrap { margin-top: 8px; }
-      .ipa-title { font-size: 12px; font-weight: 600; color: #495057; margin-bottom: 4px; }
-      .ipa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; }
-      .ipa-card { padding: 6px 8px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 13px; }
-      .ipa-tip { font-size: 12px; color: #495057; margin-top: 2px; }
+      .words-wrap { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e2e8f0; }
+      .words-title { font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; }
+      .words-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+      .words-card { padding: 7px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; font-size: 13px; }
+      .words-tip { font-size: 12px; color: #475569; margin-top: 3px; }
     </style>
     """
 
@@ -910,6 +1151,35 @@ def main() -> None:
     st.session_state.setdefault("tutor_analysis_cache", {})
     st.session_state.setdefault("tutor_active_key", "")
     st.session_state.setdefault("whisper_draft_text", "")
+    st.session_state.setdefault("last_gemini_usage", {
+        "model": GEMINI_MODEL_ID,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usd": 0.0,
+        "cached": False,
+    })
+
+    daily_gem = _load_daily_gemini_usage()
+    last_gem = st.session_state["last_gemini_usage"]
+    u_col1, u_col2, u_col3 = st.columns([1.4, 1.4, 1.2])
+    u_col1.metric(
+        "Gemini API（最後のタスク）",
+        f"${last_gem['usd']:.5f}",
+        delta="Cache Hit ($0)" if last_gem.get("cached") else f"In:{last_gem['input_tokens']} / Out:{last_gem['output_tokens']} tok",
+        delta_color="off",
+    )
+    u_col2.metric(
+        f"Gemini API（本日の通算 · {daily_gem['date']}）",
+        f"${daily_gem['usd']:.5f}",
+        delta=f"{daily_gem['calls']} calls · {daily_gem['input_tokens'] + daily_gem['output_tokens']} tok",
+        delta_color="off",
+    )
+    u_col3.metric(
+        "使用モデル",
+        GEMINI_MODEL_ID,
+        delta=f"TTS: {ELEVENLABS_MODEL_ID}",
+        delta_color="off",
+    )
 
     has_g = bool(resolve_api_key("GEMINI_API_KEY"))
     has_e = bool(resolve_api_key("ELEVENLABS_API_KEY"))
@@ -969,7 +1239,8 @@ def main() -> None:
                 if key_hash not in st.session_state["tutor_cache"]:
                     try:
                         with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
-                            plan = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
+                            plan, gem_meta = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
+                        _record_daily_gemini_usage(gem_meta["usd"], gem_meta["input_tokens"], gem_meta["output_tokens"])
                         with st.spinner(f"ElevenLabs ({ELEVENLABS_MODEL_ID}) で音声を生成中..."):
                             raw_wav = synthesize_with_voice_id(txt, vid, elevenlabs_api_key=byok_e)
                         st.session_state["tutor_cache"][key_hash] = {
@@ -979,10 +1250,20 @@ def main() -> None:
                             "plan": plan,
                             "raw_wav": raw_wav,
                         }
+                        st.session_state["last_gemini_usage"] = {**gem_meta, "cached": False}
                     except Exception as err:
                         st.error(f"エラー: {err}")
                         st.stop()
+                else:
+                    st.session_state["last_gemini_usage"] = {
+                        "model": GEMINI_MODEL_ID,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "usd": 0.0,
+                        "cached": True,
+                    }
                 st.session_state["tutor_active_key"] = key_hash
+                st.rerun()
 
     else:
         col_audio, col_sub = st.columns([2.0, 2.0])
@@ -1053,7 +1334,8 @@ def main() -> None:
                 if key_hash not in st.session_state["tutor_cache"]:
                     try:
                         with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
-                            plan = analyze_prosody_and_ipa(txt, ipa_accent, context_hint, byok_g)
+                            plan, gem_meta = analyze_prosody_and_ipa(txt, ipa_accent, context_hint, byok_g)
+                        _record_daily_gemini_usage(gem_meta["usd"], gem_meta["input_tokens"], gem_meta["output_tokens"])
                         with st.spinner("アップロード音声を WAV 変換中..."):
                             raw_wav = uploaded_audio_to_wav_bytes(uploaded_audio)
                         st.session_state["tutor_cache"][key_hash] = {
@@ -1063,10 +1345,20 @@ def main() -> None:
                             "plan": plan,
                             "raw_wav": raw_wav,
                         }
+                        st.session_state["last_gemini_usage"] = {**gem_meta, "cached": False}
                     except Exception as err:
                         st.error(f"アップロード解析エラー: {err}")
                         st.stop()
+                else:
+                    st.session_state["last_gemini_usage"] = {
+                        "model": GEMINI_MODEL_ID,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "usd": 0.0,
+                        "cached": True,
+                    }
                 st.session_state["tutor_active_key"] = key_hash
+                st.rerun()
 
     active = st.session_state["tutor_cache"].get(st.session_state["tutor_active_key"])
     if not active:
@@ -1080,7 +1372,6 @@ def main() -> None:
     st.markdown("**音声全体バー & 練習区間（start 〜 end / 最長30秒）**")
     st.audio(raw_wav, format="audio/wav")
 
-    # Initialize or clamp window slider values before rendering the synced overview SVG
     st.session_state.setdefault("tutor_window", (0.0, float(round(min(full_dur, MAX_WINDOW_SEC), 2))))
     cur_s, cur_e = st.session_state["tutor_window"]
     cur_s = max(0.0, min(float(cur_s), float(round(full_dur, 2))))
@@ -1102,6 +1393,8 @@ def main() -> None:
         win_end = round(win_start + MAX_WINDOW_SEC, 2)
         st.caption(f"最長 {MAX_WINDOW_SEC:.0f} 秒に制限して切り出しています（終了: {win_end:.2f}s）。")
 
+    window_wav = slice_wav_window(raw_wav, win_start, win_end)
+
     dl_col1, dl_col2 = st.columns(2)
     dl_col1.download_button(
         label="🔊 全体 WAV をダウンロード",
@@ -1111,23 +1404,18 @@ def main() -> None:
         use_container_width=True,
         key="btn_dl_full_wav",
     )
-
-    # Row 1: Layer toggles + Speed
-    r1_c1, r1_c2, r1_c3, r1_c4, r1_c5 = st.columns([0.65, 0.85, 0.65, 0.85, 1.4])
-    show_pitch = r1_c1.toggle("Pitch", value=True, key="tog_pitch")
-    show_wave = r1_c2.toggle("Soundwave", value=True, key="tog_wave")
-    show_text = r1_c3.toggle("Text", value=True, key="tog_text")
-    show_ipa = r1_c4.toggle("IPA symbols", value=False, key="tog_ipa")
-    speed = r1_c5.select_slider(
-        "基準再生速度（プレビュー連動）",
-        options=SPEED_OPTIONS,
-        value=1.0,
-        key="tutor_speed",
+    dl_col2.download_button(
+        label="✂️ 選択区間 WAV をダウンロード",
+        data=window_wav,
+        file_name=f"prosody_clip_{st.session_state['tutor_active_key']}.wav",
+        mime="audio/wav",
+        use_container_width=True,
+        key="btn_dl_clip_wav",
     )
 
-    # Row 2: Independent Pitch/Wave vertical scales, X-scale, font size, line duration
-    r2_c1, r2_c2, r2_c3, r2_c4, r2_c5 = st.columns(5)
-    x_scale = r2_c1.slider(
+    # Layout / scale sliders (toggles & speed live inside the embedded HTML player)
+    s1, s2, s3, s4, s5 = st.columns(5)
+    x_scale = s1.slider(
         "横スケール",
         min_value=0.1,
         max_value=3.0,
@@ -1135,7 +1423,7 @@ def main() -> None:
         step=0.1,
         key="tutor_x_scale",
     )
-    pitch_y_scale = r2_c2.slider(
+    pitch_y_scale = s2.slider(
         "Pitch縦スケール",
         min_value=0.5,
         max_value=2.0,
@@ -1143,7 +1431,7 @@ def main() -> None:
         step=0.1,
         key="tutor_pitch_y_scale",
     )
-    wave_y_scale = r2_c3.slider(
+    wave_y_scale = s3.slider(
         "音波縦スケール",
         min_value=0.2,
         max_value=3.0,
@@ -1151,7 +1439,7 @@ def main() -> None:
         step=0.1,
         key="tutor_wave_y_scale",
     )
-    font_px = r2_c4.slider(
+    font_px = s4.slider(
         "文字サイズ",
         min_value=14,
         max_value=40,
@@ -1159,7 +1447,7 @@ def main() -> None:
         step=1,
         key="tutor_font_px",
     )
-    max_line_sec = r2_c5.slider(
+    max_line_sec = s5.slider(
         "1行の長さ(秒)",
         min_value=0.6,
         max_value=6.0,
@@ -1168,87 +1456,67 @@ def main() -> None:
         key="tutor_max_line_sec",
     )
 
-    window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
-
-    dl_col2.download_button(
-        label=f"✂️ プレビュー区間 WAV をダウンロード ({speed:.1f}x)",
-        data=window_wav,
-        file_name=f"prosody_clip_{st.session_state['tutor_active_key']}_{speed:.1f}x.wav",
-        mime="audio/wav",
-        use_container_width=True,
-        key="btn_dl_clip_wav",
-    )
-
     plan = active["plan"]
-    if show_pitch or show_wave or show_text or show_ipa:
-        try:
-            analysis_key = f"{st.session_state['tutor_active_key']}|{win_start:.2f}|{win_end:.2f}|{speed:.1f}"
-            cached_analysis = st.session_state["tutor_analysis_cache"].get(analysis_key)
-            if cached_analysis is None:
-                aligned_lines = align_syllables_mms_fa(window_wav, plan)
-                gated_prosody = extract_radical_prosody_gated_bytes(window_wav)
-                cached_analysis = {
-                    "aligned_lines": aligned_lines,
-                    "gated_prosody": gated_prosody,
-                }
-                st.session_state["tutor_analysis_cache"][analysis_key] = cached_analysis
+    try:
+        analysis_key = f"{st.session_state['tutor_active_key']}|{win_start:.2f}|{win_end:.2f}"
+        cached_analysis = st.session_state["tutor_analysis_cache"].get(analysis_key)
+        if cached_analysis is None:
+            aligned_lines = align_syllables_mms_fa(window_wav, plan)
+            gated_prosody = extract_radical_prosody_gated_bytes(window_wav)
+            cached_analysis = {
+                "aligned_lines": aligned_lines,
+                "gated_prosody": gated_prosody,
+            }
+            st.session_state["tutor_analysis_cache"][analysis_key] = cached_analysis
 
-            regrouped_lines = regroup_lines_by_max_duration(
-                cached_analysis["aligned_lines"],
-                max_line_sec=max_line_sec,
-            )
+        regrouped_lines = regroup_lines_by_max_duration(
+            cached_analysis["aligned_lines"],
+            max_line_sec=max_line_sec,
+        )
 
-            hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s, {speed:.1f}x)"
-            preview_html = build_svg_prosody_html(
-                wav_bytes=window_wav,
-                aligned_lines=regrouped_lines,
-                prosody=cached_analysis["gated_prosody"],
-                title_text=hdr_title,
-                intent_note=plan.get("intent_note", ""),
-                key_ipa=plan.get("key_ipa", []),
-                x_scale=x_scale,
-                pitch_y_scale=pitch_y_scale,
-                wave_y_scale=wave_y_scale,
-                font_px=font_px,
-                show_pitch=show_pitch,
-                show_wave=show_wave,
-                show_text=show_text,
-                show_ipa=show_ipa,
-                ninja_sequence=FIXED_NINJA_SEQUENCE,
-                standalone_page=False,
-            )
-            n_lines = max(1, len(regrouped_lines))
-            est_h = int(max(660, (220 * pitch_y_scale if (show_pitch or show_wave) else 130) * n_lines + (150 if show_ipa else 120)))
-            st.iframe(preview_html, height=est_h)
+        hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s)"
+        preview_html = build_svg_prosody_html(
+            wav_bytes=window_wav,
+            aligned_lines=regrouped_lines,
+            prosody=cached_analysis["gated_prosody"],
+            title_text=hdr_title,
+            intent_note=plan.get("intent_note", ""),
+            key_ipa=plan.get("key_ipa", []),
+            x_scale=x_scale,
+            pitch_y_scale=pitch_y_scale,
+            wave_y_scale=wave_y_scale,
+            font_px=font_px,
+            ninja_sequence=FIXED_NINJA_SEQUENCE,
+            standalone_page=False,
+        )
+        n_lines = max(1, len(regrouped_lines))
+        est_h = int(max(680, (245 * pitch_y_scale) * n_lines + 230))
+        st.iframe(preview_html, height=est_h)
 
-            handout_html = build_svg_prosody_html(
-                wav_bytes=window_wav,
-                aligned_lines=regrouped_lines,
-                prosody=cached_analysis["gated_prosody"],
-                title_text=hdr_title,
-                intent_note=plan.get("intent_note", ""),
-                key_ipa=plan.get("key_ipa", []),
-                x_scale=x_scale,
-                pitch_y_scale=pitch_y_scale,
-                wave_y_scale=wave_y_scale,
-                font_px=font_px,
-                show_pitch=show_pitch,
-                show_wave=show_wave,
-                show_text=show_text,
-                show_ipa=show_ipa,
-                ninja_sequence=FIXED_NINJA_SEQUENCE,
-                standalone_page=True,
-            )
-            st.download_button(
-                label="📄 生徒配布用 HTML をダウンロード（Play Ninja 内蔵）",
-                data=handout_html.encode("utf-8"),
-                file_name=f"prosody_handout_{st.session_state['tutor_active_key']}.html",
-                mime="text/html",
-                use_container_width=True,
-                key="btn_dl_handout_html",
-            )
-        except Exception as err:
-            st.error(f"描画エラー: {err}")
+        handout_html = build_svg_prosody_html(
+            wav_bytes=window_wav,
+            aligned_lines=regrouped_lines,
+            prosody=cached_analysis["gated_prosody"],
+            title_text=hdr_title,
+            intent_note=plan.get("intent_note", ""),
+            key_ipa=plan.get("key_ipa", []),
+            x_scale=x_scale,
+            pitch_y_scale=pitch_y_scale,
+            wave_y_scale=wave_y_scale,
+            font_px=font_px,
+            ninja_sequence=FIXED_NINJA_SEQUENCE,
+            standalone_page=True,
+        )
+        st.download_button(
+            label="📄 生徒配布用 HTML をダウンロード（Play Ninja / Loop 内蔵）",
+            data=handout_html.encode("utf-8"),
+            file_name=f"prosody_handout_{st.session_state['tutor_active_key']}.html",
+            mime="text/html",
+            use_container_width=True,
+            key="btn_dl_handout_html",
+        )
+    except Exception as err:
+        st.error(f"描画エラー: {err}")
 
 
 if __name__ == "__main__":
