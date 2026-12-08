@@ -261,8 +261,8 @@ def render_overview_soundwave_svg(
     height_px: int = 68,
 ) -> None:
     """
-    Renders the full-audio overview waveform as crisp SVG with a light-blue
-    selection band and vertical cursor bars synced to (win_start, win_end).
+    Renders the full-audio overview waveform as crisp SVG on a dark background
+    with a light-blue selection band and vertical cursor bars synced to (win_start, win_end).
     """
     waveform, sr = wav_bytes_to_tensor(wav_bytes)
     mono = waveform.mean(dim=0).numpy()
@@ -292,22 +292,22 @@ def render_overview_soundwave_svg(
     sel_w = max(2.0, x1 - x0)
 
     svg_html = f"""
-    <div style="width:100%;background:#FFFFFF;border:1px solid #DEE2E6;border-radius:8px;padding:4px 8px;box-sizing:border-box;margin:4px 0 6px 0;">
-      <svg viewBox="0 0 {vb_w} {vb_h}" preserveAspectRatio="none" style="width:100%;height:{vb_h}px;display:block;">
+    <div style="width:100%;background:#111827;border:1px solid #334155;border-radius:8px;padding:4px 8px;box-sizing:border-box;margin:4px 0 6px 0;">
+      <svg viewBox="0 0 {vb_w} {vb_h}" preserveAspectRatio="none" style="width:100%;height:{vb_h}px;display:block;background:#111827;border-radius:4px;">
         <!-- Dimmed regions outside selected window -->
-        <rect x="0" y="0" width="{x0:.1f}" height="{vb_h}" fill="#F8F9FA" fill-opacity="0.72"/>
-        <rect x="{x1:.1f}" y="0" width="{max(0.0, vb_w - x1):.1f}" height="{vb_h}" fill="#F8F9FA" fill-opacity="0.72"/>
+        <rect x="0" y="0" width="{x0:.1f}" height="{vb_h}" fill="#030712" fill-opacity="0.65"/>
+        <rect x="{x1:.1f}" y="0" width="{max(0.0, vb_w - x1):.1f}" height="{vb_h}" fill="#030712" fill-opacity="0.65"/>
         <!-- Light-blue selected window highlight -->
-        <rect x="{x0:.1f}" y="0" width="{sel_w:.1f}" height="{vb_h}" fill="#38BDF8" fill-opacity="0.16"/>
+        <rect x="{x0:.1f}" y="0" width="{sel_w:.1f}" height="{vb_h}" fill="#38BDF8" fill-opacity="0.18"/>
         <!-- Zero baseline -->
-        <line x1="0" y1="{mid_y:.1f}" x2="{vb_w}" y2="{mid_y:.1f}" stroke="#E9ECEF" stroke-width="1"/>
+        <line x1="0" y1="{mid_y:.1f}" x2="{vb_w}" y2="{mid_y:.1f}" stroke="#334155" stroke-width="1"/>
         <!-- Crisp vector waveform -->
-        <path d="{d_wave}" fill="none" stroke="#1E8494" stroke-width="0.95" stroke-opacity="0.9"/>
+        <path d="{d_wave}" fill="none" stroke="#2DD4BF" stroke-width="0.95" stroke-opacity="0.9"/>
         <!-- Light-blue vertical boundary bars synced to range slider -->
-        <line x1="{x0:.1f}" y1="0" x2="{x0:.1f}" y2="{vb_h}" stroke="#00B4D8" stroke-width="2.6"/>
-        <line x1="{x1:.1f}" y1="0" x2="{x1:.1f}" y2="{vb_h}" stroke="#00B4D8" stroke-width="2.6"/>
-        <circle cx="{x0:.1f}" cy="6" r="3.5" fill="#00B4D8"/>
-        <circle cx="{x1:.1f}" cy="6" r="3.5" fill="#00B4D8"/>
+        <line x1="{x0:.1f}" y1="0" x2="{x0:.1f}" y2="{vb_h}" stroke="#38BDF8" stroke-width="2.6"/>
+        <line x1="{x1:.1f}" y1="0" x2="{x1:.1f}" y2="{vb_h}" stroke="#38BDF8" stroke-width="2.6"/>
+        <circle cx="{x0:.1f}" cy="6" r="3.5" fill="#38BDF8"/>
+        <circle cx="{x1:.1f}" cy="6" r="3.5" fill="#38BDF8"/>
       </svg>
     </div>
     """
