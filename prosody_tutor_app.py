@@ -3,7 +3,7 @@ prosody_tutor_app.py: Local Streamlit App for Intonation / Prosody Coaching
 Run with: streamlit run prosody_tutor_app.py
 """
 import base64
-from datetime import date
+from datetime import date, datetime
 import hashlib
 import io
 import json
@@ -49,14 +49,16 @@ except ImportError:
 
 
 # =====================================================================
-# Models, Pricing, Accent / Voice Catalog & Fixed Ninja Sequence
+# Models, Pricing, Paths, Accent / Voice Catalog & Fixed Ninja Sequence
 # =====================================================================
 GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
 
 GEMINI_INPUT_USD_PER_M = 0.30
 GEMINI_OUTPUT_USD_PER_M = 2.50
-USAGE_LOG_PATH = Path(__file__).resolve().parent / ".api_usage_log.json"
+APP_DIR = Path(__file__).resolve().parent
+USAGE_LOG_PATH = APP_DIR / ".api_usage_log.json"
+SNAPSHOT_DIR = APP_DIR / "saved_snapshots"
 
 VOICE_CATALOG: dict[str, dict[str, str]] = {
     "US (Conversational)": {
@@ -109,6 +111,128 @@ COMMON_WORD_IPA_FALLBACK: dict[str, str] = {
 }
 
 
+# =====================================================================
+# Snapshot Serialization / Deserialization (Zero-API Save & Load)
+# =====================================================================
+def _serialize_prosody_dict(prosody: dict) -> dict:
+    out: dict = {}
+    for k, v in prosody.items():
+        if isinstance(v, np.ndarray):
+            out[k] = v.tolist()
+        elif isinstance(v, (tuple, list)):
+            out[k] = [float(x) if isinstance(x, (np.floating, float)) else x for x in v]
+        elif isinstance(v, (np.floating, np.integer)):
+            out[k] = v.item()
+        else:
+            out[k] = v
+    return out
+
+
+def _deserialize_prosody_dict(raw_prosody: dict) -> dict:
+    out: dict = {}
+    float_keys = {"times", "norm_pitch", "norm_energy", "sample_times", "norm_samples"}
+    for k, v in raw_prosody.items():
+        if k in float_keys:
+            out[k] = np.asarray(v, dtype=float)
+        elif k == "voiced_mask":
+            out[k] = np.asarray(v, dtype=bool)
+        elif k == "hz_bounds" and isinstance(v, list):
+            out[k] = tuple(float(x) for x in v)
+        else:
+            out[k] = v
+    return out
+
+
+def build_snapshot_json_bytes(
+    active_entry: dict,
+    win_start: float,
+    win_end: float,
+    aligned_lines: list[list[dict]],
+    gated_prosody: dict,
+    ui_settings: dict,
+) -> bytes:
+    payload = {
+        "schema_version": 1,
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+        "text": active_entry["text"],
+        "accent": active_entry["accent"],
+        "voice_label": active_entry["voice_label"],
+        "plan": active_entry["plan"],
+        "raw_wav_b64": base64.b64encode(active_entry["raw_wav"]).decode("ascii"),
+        "window": {
+            "start": float(win_start),
+            "end": float(win_end),
+        },
+        "aligned_lines": aligned_lines,
+        "gated_prosody": _serialize_prosody_dict(gated_prosody),
+        "ui_settings": ui_settings,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def restore_snapshot_into_session(snapshot_bytes: bytes) -> str:
+    data = json.loads(snapshot_bytes.decode("utf-8"))
+    if "raw_wav_b64" not in data or "plan" not in data:
+        raise ValueError("無効なスナップショット形式です（raw_wav_b64 または plan がありません）。")
+
+    raw_wav = base64.b64decode(data["raw_wav_b64"])
+    text = str(data.get("text", ""))
+    accent = str(data.get("accent", "US (Conversational)"))
+    voice_label = str(data.get("voice_label", "Loaded Snapshot"))
+    plan = data["plan"]
+
+    key_hash = hashlib.sha256(
+        f"snap|{text}|{accent}|{voice_label}|{hashlib.sha256(raw_wav).hexdigest()[:12]}".encode()
+    ).hexdigest()[:16]
+
+    st.session_state["tutor_cache"][key_hash] = {
+        "text": text,
+        "accent": accent,
+        "voice_label": voice_label,
+        "plan": plan,
+        "raw_wav": raw_wav,
+    }
+
+    win = data.get("window", {})
+    w_start = float(win.get("start", 0.0))
+    w_end = float(win.get("end", get_wav_duration(raw_wav)))
+    st.session_state["tutor_window"] = (round(w_start, 2), round(w_end, 2))
+
+    if "aligned_lines" in data and "gated_prosody" in data:
+        analysis_key = f"{key_hash}|{w_start:.2f}|{w_end:.2f}"
+        st.session_state["tutor_analysis_cache"][analysis_key] = {
+            "aligned_lines": data["aligned_lines"],
+            "gated_prosody": _deserialize_prosody_dict(data["gated_prosody"]),
+        }
+
+    ui = data.get("ui_settings", {})
+    if "font_px" in ui:
+        st.session_state["tutor_font_px"] = int(ui["font_px"])
+    if "max_words_line" in ui:
+        st.session_state["tutor_max_words_line"] = int(ui["max_words_line"])
+    if "max_line_sec" in ui:
+        st.session_state["tutor_max_line_sec"] = float(ui["max_line_sec"])
+
+    st.session_state["tutor_active_key"] = key_hash
+    st.session_state["last_gemini_usage"] = {
+        "model": GEMINI_MODEL_ID,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usd": 0.0,
+        "cached": True,
+    }
+    return key_hash
+
+
+def _list_saved_snapshots() -> list[Path]:
+    if not SNAPSHOT_DIR.is_dir():
+        return []
+    return sorted(SNAPSHOT_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+# =====================================================================
+# Gemini Cost Ledger
+# =====================================================================
 def _load_daily_gemini_usage() -> dict:
     today_str = date.today().isoformat()
     default_val = {
@@ -440,10 +564,6 @@ def regroup_lines_smart(
     max_line_sec: float = 4.2,
     pause_gap_sec: float = 0.28,
 ) -> list[list[dict]]:
-    """
-    Breaks lines naturally at sentence/clause boundaries and long inter-word pauses,
-    while capping lines at max_words_per_line (default 14) and max_line_sec.
-    """
     flat_words = [w for line in aligned_lines for w in line if w]
     if not flat_words:
         return aligned_lines
@@ -547,7 +667,6 @@ def build_svg_prosody_html(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    # Base coordinate space sized comfortably for 12-15 words on desktop; responsive Auto Fit scales in JS
     base_plot_w = 1140.0
     left_m = 74.0
     right_m = 28.0
@@ -608,7 +727,6 @@ def build_svg_prosody_html(
         box_bot = y_ipa_bot_row + 8.0
         focus_intervals: list[tuple[float, float]] = []
 
-        # 1. Background word boxes
         for w_i, w_item in enumerate(line_words):
             wx0 = t_to_x(float(w_item["start"]))
             wx1 = t_to_x(float(w_item["end"]))
@@ -627,7 +745,6 @@ def build_svg_prosody_html(
                 f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="0.9" fill-opacity="0.82" style="cursor:pointer;"/>'
             )
 
-        # 2. Midground horizontal reference lines inside scalable pitch group
         y_top = y_floor - y_span
         y_mid = y_floor - y_span * norm_mid
         y_flat_zero = y_floor - y_span * 0.5
@@ -643,7 +760,6 @@ def build_svg_prosody_html(
             f'</g>'
         )
 
-        # Pitch curve inside the same pitch-scalable group
         p_mask = (p_times >= t_start) & (p_times <= t_end)
         if np.sum(p_mask) > 2:
             pt_s = p_times[p_mask]
@@ -663,7 +779,7 @@ def build_svg_prosody_html(
                 )
             pitch_segs.append("</g>")
             svg_parts.append("".join(pitch_segs))
-        svg_parts.append("</g>")  # close pitch_scale_grp
+        svg_parts.append("</g>")
 
         svg_parts.append(
             f'<g class="flat-ref-layer" style="display:none;">'
@@ -672,7 +788,6 @@ def build_svg_prosody_html(
             f'</g>'
         )
 
-        # 3. Soundwave paths (dynamically updated in JS when Pitch Y or Wave Y changes)
         w_mask = (s_times >= t_start) & (s_times <= t_end)
         wave_js_payload = None
         if np.sum(w_mask) > 10:
@@ -705,7 +820,6 @@ def build_svg_prosody_html(
                 "a": [round(float(v), 4) for v in wa_s],
             }
 
-        # 4. Foreground words + per-word IPA below each word
         tier_right_x = [-1e9, -1e9]
         for w_item in line_words:
             wx0 = t_to_x(float(w_item["start"]))
@@ -759,7 +873,6 @@ def build_svg_prosody_html(
                 "y1": float(box_bot),
             })
 
-        # 5. Playhead line & dot
         p_mask = (p_times >= t_start) & (p_times <= t_end)
         if np.sum(p_mask) > 1:
             pt_s = p_times[p_mask]
@@ -918,8 +1031,6 @@ def build_svg_prosody_html(
       function runResponsiveAutoFit() {{
         const stageW = stage ? stage.clientWidth : window.innerWidth;
         if (!stageW || stageW <= 0) return;
-        // Fit base coordinate width cleanly to current viewport/container width
-        // On narrow mobile screens (< 680px), preserve a readable minimum zoom with horizontal scroll
         const rawRatio = stageW / BASE_VB_W;
         const fitScale = stageW < 680 ? Math.max(0.65, rawRatio) : Math.max(0.4, Math.min(2.0, rawRatio));
         applyXScale(fitScale);
@@ -1342,6 +1453,47 @@ def main() -> None:
         delta_color="off",
     )
 
+    # =====================================================================
+    # Quick Load Snapshot (Zero-API Restore for Development & Reuse)
+    # =====================================================================
+    with st.expander("📂 保存済み解析データ（Snapshot）を Load（API消費ゼロ）", expanded=False):
+        ld_c1, ld_c2 = st.columns(2)
+        with ld_c1:
+            saved_files = _list_saved_snapshots()
+            if saved_files:
+                selected_snap = st.selectbox(
+                    "ローカル保存済みファイル（./saved_snapshots/）",
+                    options=saved_files,
+                    format_func=lambda p: p.name,
+                    key="sel_local_snapshot",
+                )
+                if st.button("選択したローカルデータを Load", use_container_width=True, key="btn_load_local_snap"):
+                    try:
+                        restore_snapshot_into_session(selected_snap.read_bytes())
+                        st.success(f"復元しました: {selected_snap.name}")
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Load エラー: {err}")
+            else:
+                st.caption("まだ `./saved_snapshots/` に保存データはありません。下の描画画面から保存できます。")
+
+        with ld_c2:
+            uploaded_snap = st.file_uploader(
+                "スナップショット JSON をドロップして Load",
+                type=["json"],
+                key="up_snapshot_json",
+            )
+            if st.button("ドロップした JSON を Load", use_container_width=True, key="btn_load_uploaded_snap"):
+                if not uploaded_snap:
+                    st.warning("先にスナップショット `.json` ファイルをドロップまたは選択してください。")
+                else:
+                    try:
+                        restore_snapshot_into_session(uploaded_snap.getvalue())
+                        st.success(f"復元しました: {uploaded_snap.name}")
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Load エラー: {err}")
+
     has_g = bool(resolve_api_key("GEMINI_API_KEY"))
     has_e = bool(resolve_api_key("ELEVENLABS_API_KEY"))
     byok_g = ""
@@ -1574,7 +1726,6 @@ def main() -> None:
         key="btn_dl_clip_wav",
     )
 
-    # Line-breaking & typography controls (X / Pitch Y / Wave Y live inside the HTML player)
     s1, s2, s3 = st.columns(3)
     font_px = s1.slider(
         "文字サイズ",
@@ -1636,6 +1787,40 @@ def main() -> None:
         est_h = int(max(680, 260 * n_lines + 230))
         st.iframe(preview_html, height=est_h)
 
+        # =====================================================================
+        # Explicit Save / Export Controls (Snapshot JSON + Student HTML)
+        # =====================================================================
+        snap_bytes = build_snapshot_json_bytes(
+            active_entry=active,
+            win_start=win_start,
+            win_end=win_end,
+            aligned_lines=cached_analysis["aligned_lines"],
+            gated_prosody=cached_analysis["gated_prosody"],
+            ui_settings={
+                "font_px": font_px,
+                "max_words_line": max_words_line,
+                "max_line_sec": max_line_sec,
+            },
+        )
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", active["text"][:28]).strip("_").lower() or "clip"
+        snap_filename = f"prosody_snapshot_{slug}_{st.session_state['tutor_active_key']}.json"
+
+        save_c1, save_c2, save_c3 = st.columns([1.1, 1.1, 1.4])
+        if save_c1.button("💾 ローカルに解析データを保存", use_container_width=True, key="btn_save_local_snap"):
+            SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = SNAPSHOT_DIR / snap_filename
+            out_path.write_bytes(snap_bytes)
+            st.toast(f"保存しました: {out_path.name}")
+
+        save_c2.download_button(
+            label="📥 解析データ (.json) をダウンロード",
+            data=snap_bytes,
+            file_name=snap_filename,
+            mime="application/json",
+            use_container_width=True,
+            key="btn_dl_snap_json",
+        )
+
         handout_html = build_svg_prosody_html(
             wav_bytes=window_wav,
             aligned_lines=regrouped_lines,
@@ -1647,8 +1832,8 @@ def main() -> None:
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=True,
         )
-        st.download_button(
-            label="📄 生徒配布用 HTML をダウンロード（Auto Fit / X・Pitch Y・Wave Y / Play Ninja 内蔵）",
+        save_c3.download_button(
+            label="📄 生徒配布用 HTML をダウンロード",
             data=handout_html.encode("utf-8"),
             file_name=f"prosody_handout_{st.session_state['tutor_active_key']}.html",
             mime="text/html",
