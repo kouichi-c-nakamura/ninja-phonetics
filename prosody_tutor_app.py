@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import tempfile
 import wave
 
 from google import genai
@@ -67,6 +68,46 @@ VOICE_CATALOG: dict[str, dict[str, str]] = {
 
 SPEED_OPTIONS = [round(0.5 + 0.1 * i, 1) for i in range(8)]  # 0.5 .. 1.2
 MAX_WINDOW_SEC = 30.0
+
+
+def transcribe_wav_with_whisper(wav_bytes: bytes, model_size: str = "base") -> str:
+    """
+    Transcribes WAV bytes using faster-whisper or openai-whisper if installed.
+    Raises RuntimeError with a clear message if neither package is available.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(wav_bytes)
+        tmp_path = tmp.name
+
+    try:
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            segments, _ = model.transcribe(tmp_path, beam_size=5)
+            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            if text:
+                return text
+        except ImportError:
+            pass
+
+        try:
+            import whisper  # type: ignore
+
+            model = whisper.load_model(model_size)
+            result = model.transcribe(tmp_path)
+            text = str(result.get("text", "")).strip()
+            if text:
+                return text
+        except ImportError:
+            pass
+
+        raise RuntimeError(
+            "Whisper パッケージが見つかりません（`pip install faster-whisper` または `pip install openai-whisper`）。"
+            "「テキスト入力」モードで英文を入力してください。"
+        )
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
 
 
 def analyze_prosody_and_ipa(
@@ -357,7 +398,6 @@ def build_svg_prosody_html(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    # x_scale=1.0 fills the full container width; x_scale > 1.0 scrolls horizontally
     base_plot_w = 960.0 * float(x_scale)
     left_m = 68.0
     right_m = 28.0
@@ -365,7 +405,6 @@ def build_svg_prosody_html(
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
     y_span = 110.0 * float(y_scale)
-    # Reserve vertical room for 2 staggered text rows to prevent word collisions
     text_block_h = (font_px * 2.35 + 16.0) if show_text else 12.0
     row_h = (y_span + text_block_h + 34.0) if show_curve else (text_block_h + 30.0)
     top_pad = 44.0 if (title_text or (intent_note and show_text)) else 14.0
@@ -373,7 +412,6 @@ def build_svg_prosody_html(
 
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
-    # p_energy = np.asarray(prosody["norm_energy"], dtype=float)
     p_voiced = np.asarray(prosody.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
     s_times = np.asarray(prosody["sample_times"], dtype=float)
     s_amps = np.asarray(prosody["norm_samples"], dtype=float)
@@ -427,7 +465,6 @@ def build_svg_prosody_html(
         box_bot = (y_text_bot_row + 8.0) if show_text else (y_floor + 8.0)
         focus_intervals: list[tuple[float, float]] = []
 
-        # Track right edge of each stagger tier (0 = upper row, 1 = lower row) for collision avoidance
         tier_right_x = [-1e9, -1e9]
 
         for w_i, w_item in enumerate(line_words):
@@ -488,7 +525,6 @@ def build_svg_prosody_html(
             })
 
         if show_curve:
-            # High-resolution soundwave capped safely at 5,000 points with crisp thin stroke
             w_mask = (s_times >= t_start) & (s_times <= t_end)
             if np.sum(w_mask) > 10:
                 wt = s_times[w_mask]
@@ -507,7 +543,6 @@ def build_svg_prosody_html(
                     f'<path d="{d_wave}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62"/>'
                 )
 
-            # Uniform stroke width on F0 pitch curve
             p_mask = (p_times >= t_start) & (p_times <= t_end)
             if np.sum(p_mask) > 2:
                 pt_s = p_times[p_mask]
@@ -519,7 +554,6 @@ def build_svg_prosody_html(
                     tm = 0.5 * (pt_s[k] + pt_s[k + 1])
                     is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
                     col = "#F26419" if is_nuc else "#1E8494"
-                    # sw = 1.2 + 6.8 * float(0.5 * (pe_s[k] + pe_s[k + 1]))
                     sw = 2.2
                     dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
                     svg_parts.append(
@@ -558,7 +592,6 @@ def build_svg_prosody_html(
         )
         ipa_block = f"<div class='ipa-wrap'><div class='ipa-title'>Key Vocabulary IPA</div><div class='ipa-grid'>{cards}</div></div>"
 
-    # At x_scale=1.0, SVG spans 100% of container width; when zoomed > 1.0, widens smoothly with horizontal scroll
     svg_css_width = f"{max(20, int(round(float(x_scale) * 100)))}%"
     svg_markup = (
         f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" '
@@ -691,6 +724,7 @@ def main() -> None:
     st.session_state.setdefault("tutor_cache", {})
     st.session_state.setdefault("tutor_analysis_cache", {})
     st.session_state.setdefault("tutor_active_key", "")
+    st.session_state.setdefault("whisper_draft_text", "")
 
     has_g = bool(resolve_api_key("GEMINI_API_KEY"))
     has_e = bool(resolve_api_key("ELEVENLABS_API_KEY"))
@@ -702,111 +736,152 @@ def main() -> None:
             byok_g = c1.text_input("GEMINI_API_KEY", type="password", key="tutor_byok_g")
             byok_e = c2.text_input("ELEVENLABS_API_KEY", type="password", key="tutor_byok_e")
 
-    col_txt, col_cfg = st.columns([2.5, 1.5])
-    with col_txt:
-        sample_text = st.text_area(
-            "例文を貼り付け（1〜2文・短め推奨）",
-            value="I didn't order the spicy one. I asked for the mild version.",
-            height=90,
-            max_chars=320,
-            key="tutor_text",
-        )
-        context_hint = st.text_input(
-            "ニュアンス・状況メモ（任意）",
-            value="Contrasting what was ordered vs. what was actually requested.",
-            key="tutor_ctx",
-        )
-        uploaded_audio = st.file_uploader(
-            "既存音声ファイルをドロップ / アップロード（WAV / MP3 / M4A / OGG / FLAC）",
-            type=["wav", "mp3", "m4a", "ogg", "flac"],
-            key="tutor_audio_upload",
-        )
-
-    with col_cfg:
-        accent_group = st.radio(
-            "アクセント（Conversational）",
-            options=list(VOICE_CATALOG.keys()),
-            horizontal=True,
-            key="tutor_accent",
-        )
-        voices_in_accent = VOICE_CATALOG[accent_group]
-        voice_label = st.selectbox(
-            "話者（3種）",
-            options=list(voices_in_accent.keys()),
-            key="tutor_voice",
-        )
-        speed = st.select_slider(
-            "再生速度",
-            options=SPEED_OPTIONS,
-            value=1.0,
-            key="tutor_speed",
-        )
-
-    b_col1, b_col2 = st.columns(2)
-    gen_clicked = b_col1.button(
-        "生成して解析",
-        type="primary",
-        use_container_width=True,
-        key="btn_generate_analyze",
-    )
-    use_upload_clicked = b_col2.button(
-        "アップロード音声で解析",
-        use_container_width=True,
-        key="btn_analyze_upload",
+    origin_mode = st.radio(
+        "入力の起点",
+        options=["1. テキスト起点（Voice メニュー）", "2. 音声起点（テキスト入力 / Whisper）"],
+        horizontal=True,
+        key="tutor_origin_mode",
     )
 
-    if gen_clicked:
-        txt = sample_text.strip()
-        if not txt:
-            st.warning("例文を入力してください。")
-        else:
-            vid = voices_in_accent[voice_label]
-            key_hash = hashlib.sha256(f"tts|{txt}|{vid}|{context_hint}".encode()).hexdigest()[:16]
-            if key_hash not in st.session_state["tutor_cache"]:
-                try:
-                    with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
-                        plan = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
-                    with st.spinner(f"ElevenLabs ({ELEVENLABS_MODEL_ID}) で音声を生成中..."):
-                        raw_wav = synthesize_with_voice_id(txt, vid, elevenlabs_api_key=byok_e)
-                    st.session_state["tutor_cache"][key_hash] = {
-                        "text": txt,
-                        "accent": accent_group,
-                        "voice_label": voice_label,
-                        "plan": plan,
-                        "raw_wav": raw_wav,
-                    }
-                except Exception as err:
-                    st.error(f"エラー: {err}")
-                    st.stop()
-            st.session_state["tutor_active_key"] = key_hash
+    context_hint = st.text_input(
+        "ニュアンス・状況メモ（任意）",
+        value="Contrasting what was ordered vs. what was actually requested.",
+        key="tutor_ctx",
+    )
 
-    if use_upload_clicked:
-        txt = sample_text.strip()
-        if not uploaded_audio:
-            st.warning("先に音声ファイルをドロップまたは選択してください。")
-        elif not txt:
-            st.warning("アライメント用の英文テキストを入力してください。")
-        else:
-            up_bytes = uploaded_audio.getvalue()
-            up_hash = hashlib.sha256(up_bytes).hexdigest()[:12]
-            key_hash = hashlib.sha256(f"up|{txt}|{accent_group}|{context_hint}|{up_hash}".encode()).hexdigest()[:16]
-            if key_hash not in st.session_state["tutor_cache"]:
-                try:
-                    with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
-                        plan = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
-                    with st.spinner("アップロード音声を WAV 変換中..."):
-                        raw_wav = uploaded_audio_to_wav_bytes(uploaded_audio)
-                    st.session_state["tutor_cache"][key_hash] = {
-                        "text": txt,
-                        "accent": accent_group,
-                        "voice_label": f"Uploaded ({uploaded_audio.name})",
-                        "plan": plan,
-                        "raw_wav": raw_wav,
-                    }
-                except Exception as err:
-                    st.error(f"アップロード解析エラー: {err}")
-                    st.stop()
-            st.session_state["tutor_active_key"] = key_hash
+    if origin_mode.startswith("1."):
+        col_txt, col_voice = st.columns([2.4, 1.6])
+        with col_txt:
+            sample_text = st.text_area(
+                "例文を入力（1〜2文・短め推奨）",
+                value="I didn't order the spicy one. I asked for the mild version.",
+                height=90,
+                max_chars=320,
+                key="tutor_text_origin",
+            )
+        with col_voice:
+            st.markdown("**Voice メニュー**")
+            accent_group = st.radio(
+                "アクセント",
+                options=list(VOICE_CATALOG.keys()),
+                horizontal=True,
+                key="tutor_accent",
+            )
+            voices_in_accent = VOICE_CATALOG[accent_group]
+            voice_label = st.selectbox(
+                "話者",
+                options=list(voices_in_accent.keys()),
+                key="tutor_voice",
+            )
+
+        if st.button("生成して解析", type="primary", use_container_width=True, key="btn_generate_analyze"):
+            txt = sample_text.strip()
+            if not txt:
+                st.warning("例文を入力してください。")
+            else:
+                vid = voices_in_accent[voice_label]
+                key_hash = hashlib.sha256(f"tts|{txt}|{vid}|{context_hint}".encode()).hexdigest()[:16]
+                if key_hash not in st.session_state["tutor_cache"]:
+                    try:
+                        with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
+                            plan = analyze_prosody_and_ipa(txt, accent_group, context_hint, byok_g)
+                        with st.spinner(f"ElevenLabs ({ELEVENLABS_MODEL_ID}) で音声を生成中..."):
+                            raw_wav = synthesize_with_voice_id(txt, vid, elevenlabs_api_key=byok_e)
+                        st.session_state["tutor_cache"][key_hash] = {
+                            "text": txt,
+                            "accent": accent_group,
+                            "voice_label": voice_label,
+                            "plan": plan,
+                            "raw_wav": raw_wav,
+                        }
+                    except Exception as err:
+                        st.error(f"エラー: {err}")
+                        st.stop()
+                st.session_state["tutor_active_key"] = key_hash
+
+    else:
+        col_audio, col_sub = st.columns([2.0, 2.0])
+        with col_audio:
+            uploaded_audio = st.file_uploader(
+                "音声ファイルをドロップ / 選択",
+                type=["wav", "mp3", "m4a", "ogg", "flac"],
+                key="tutor_audio_upload",
+            )
+            audio_sub_mode = st.radio(
+                "テキスト取得方法",
+                options=["2-1. テキスト入力", "2-2. 音声から Whisper"],
+                horizontal=True,
+                key="tutor_audio_sub_mode",
+            )
+            ipa_accent = st.selectbox(
+                "IPA 基準アクセント",
+                options=list(VOICE_CATALOG.keys()),
+                key="tutor_audio_ipa_accent",
+            )
+
+        with col_sub:
+            if audio_sub_mode.startswith("2-2."):
+                whisper_size = st.selectbox(
+                    "Whisper モデルサイズ",
+                    options=["tiny", "base", "small"],
+                    index=1,
+                    key="tutor_whisper_size",
+                )
+                if st.button("Whisper で文字起こし", use_container_width=True, key="btn_whisper_transcribe"):
+                    if not uploaded_audio:
+                        st.warning("先に音声ファイルをドロップまたは選択してください。")
+                    else:
+                        try:
+                            with st.spinner("WAV 変換と Whisper 文字起こし中..."):
+                                wav_tmp = uploaded_audio_to_wav_bytes(uploaded_audio)
+                                st.session_state["whisper_draft_text"] = transcribe_wav_with_whisper(wav_tmp, whisper_size)
+                        except Exception as err:
+                            st.error(f"Whisper 文字起こしエラー: {err}")
+
+                sample_text = st.text_area(
+                    "文字起こし結果（必要なら修正可）",
+                    value=st.session_state["whisper_draft_text"],
+                    height=85,
+                    max_chars=320,
+                    key="tutor_text_whisper",
+                )
+                st.session_state["whisper_draft_text"] = sample_text
+            else:
+                sample_text = st.text_area(
+                    "テキスト入力（音声に対応する英文）",
+                    value=st.session_state["whisper_draft_text"] or "I didn't order the spicy one. I asked for the mild version.",
+                    height=115,
+                    max_chars=320,
+                    key="tutor_text_manual",
+                )
+
+        if st.button("音声とテキストで解析", type="primary", use_container_width=True, key="btn_analyze_upload"):
+            txt = sample_text.strip()
+            if not uploaded_audio:
+                st.warning("先に音声ファイルをドロップまたは選択してください。")
+            elif not txt:
+                st.warning("英文テキストを入力するか、Whisper で文字起こししてください。")
+            else:
+                up_bytes = uploaded_audio.getvalue()
+                up_hash = hashlib.sha256(up_bytes).hexdigest()[:12]
+                key_hash = hashlib.sha256(f"up|{txt}|{ipa_accent}|{context_hint}|{up_hash}".encode()).hexdigest()[:16]
+                if key_hash not in st.session_state["tutor_cache"]:
+                    try:
+                        with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
+                            plan = analyze_prosody_and_ipa(txt, ipa_accent, context_hint, byok_g)
+                        with st.spinner("アップロード音声を WAV 変換中..."):
+                            raw_wav = uploaded_audio_to_wav_bytes(uploaded_audio)
+                        st.session_state["tutor_cache"][key_hash] = {
+                            "text": txt,
+                            "accent": ipa_accent,
+                            "voice_label": f"Uploaded ({uploaded_audio.name})",
+                            "plan": plan,
+                            "raw_wav": raw_wav,
+                        }
+                    except Exception as err:
+                        st.error(f"アップロード解析エラー: {err}")
+                        st.stop()
+                st.session_state["tutor_active_key"] = key_hash
 
     active = st.session_state["tutor_cache"].get(st.session_state["tutor_active_key"])
     if not active:
@@ -834,8 +909,6 @@ def main() -> None:
         win_end = round(win_start + MAX_WINDOW_SEC, 2)
         st.caption(f"最長 {MAX_WINDOW_SEC:.0f} 秒に制限して切り出しています（終了: {win_end:.2f}s）。")
 
-    window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
-
     dl_col1, dl_col2 = st.columns(2)
     dl_col1.download_button(
         label="🔊 全体 WAV をダウンロード",
@@ -845,20 +918,19 @@ def main() -> None:
         use_container_width=True,
         key="btn_dl_full_wav",
     )
-    dl_col2.download_button(
-        label=f"✂️ 選択区間 WAV をダウンロード ({speed:.1f}x)",
-        data=window_wav,
-        file_name=f"prosody_clip_{st.session_state['tutor_active_key']}_{speed:.1f}x.wav",
-        mime="audio/wav",
-        use_container_width=True,
-        key="btn_dl_clip_wav",
-    )
 
-    t1, t2, t3, t4, t5, t6, t7 = st.columns([0.65, 0.65, 0.85, 1.0, 1.0, 0.85, 1.05])
+    # Preview-linked controls: speed slider directly governs preview audio & SVG alignment
+    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([0.55, 0.55, 0.75, 0.9, 0.9, 0.75, 0.85, 0.9])
     show_curve = t1.toggle("Curve", value=True, key="tog_curve")
     show_text = t2.toggle("Text", value=True, key="tog_text")
     show_ipa = t3.toggle("IPA symbols", value=False, key="tog_ipa")
-    x_scale = t4.slider(
+    speed = t4.select_slider(
+        "再生速度（プレビュー連動）",
+        options=SPEED_OPTIONS,
+        value=1.0,
+        key="tutor_speed",
+    )
+    x_scale = t5.slider(
         "横スケール",
         min_value=0.1,
         max_value=3.0,
@@ -866,7 +938,7 @@ def main() -> None:
         step=0.1,
         key="tutor_x_scale",
     )
-    y_scale = t5.slider(
+    y_scale = t6.slider(
         "縦スケール",
         min_value=0.5,
         max_value=2.0,
@@ -874,7 +946,7 @@ def main() -> None:
         step=0.1,
         key="tutor_y_scale",
     )
-    font_px = t6.slider(
+    font_px = t7.slider(
         "文字サイズ",
         min_value=14,
         max_value=40,
@@ -882,13 +954,24 @@ def main() -> None:
         step=1,
         key="tutor_font_px",
     )
-    max_line_sec = t7.slider(
+    max_line_sec = t8.slider(
         "1行の長さ(秒)",
         min_value=0.6,
         max_value=6.0,
         value=2.0,
         step=0.1,
         key="tutor_max_line_sec",
+    )
+
+    window_wav = adjust_speed_and_slice_wav(raw_wav, win_start, win_end, speed)
+
+    dl_col2.download_button(
+        label=f"✂️ プレビュー区間 WAV をダウンロード ({speed:.1f}x)",
+        data=window_wav,
+        file_name=f"prosody_clip_{st.session_state['tutor_active_key']}_{speed:.1f}x.wav",
+        mime="audio/wav",
+        use_container_width=True,
+        key="btn_dl_clip_wav",
     )
 
     plan = active["plan"]
