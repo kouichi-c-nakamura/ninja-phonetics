@@ -54,7 +54,6 @@ except ImportError:
 GEMINI_MODEL_ID = "gemini-3.5-flash-lite"
 ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
 
-# Estimated Gemini API pricing (USD per 1M tokens)
 GEMINI_INPUT_USD_PER_M = 0.30
 GEMINI_OUTPUT_USD_PER_M = 2.50
 USAGE_LOG_PATH = Path(__file__).resolve().parent / ".api_usage_log.json"
@@ -199,7 +198,7 @@ def analyze_prosody_and_ipa(
     2. For every word on each line, split orthographic letters into syllables that join back to the exact word (keeping punctuation on the final syllable).
     3. Assign syllable stress: 2 = nuclear focus, 1 = lexical stress of content word, 0 = unstressed/reduced.
     4. Provide a 1-sentence situational intent_note.
-    5. Provide an IPA transcription ("word_ipa") for EVERY word in the passage reflecting connected/weak/strong realization in context (e.g., "of" -> "/əv/").
+    5. Provide an IPA transcription ("ipa") for EVERY word in the passage reflecting connected/weak/strong realization in context (e.g., "of" -> "/əv/").
     6. Pick up to 5 challenging or phonetically notable words from the text and provide their IPA transcription ("ipa") and a brief Japanese/concise tip ("tip").
 
     Return strictly valid JSON matching:
@@ -435,28 +434,57 @@ def refine_word_boundaries_by_energy(
     return refined_lines
 
 
-def regroup_lines_by_max_duration(
+def regroup_lines_smart(
     aligned_lines: list[list[dict]],
-    max_line_sec: float,
+    max_words_per_line: int = 14,
+    max_line_sec: float = 4.2,
+    pause_gap_sec: float = 0.28,
 ) -> list[list[dict]]:
+    """
+    Breaks lines naturally at sentence/clause boundaries and long inter-word pauses,
+    while capping lines at max_words_per_line (default 14) and max_line_sec.
+    """
     flat_words = [w for line in aligned_lines for w in line if w]
     if not flat_words:
         return aligned_lines
 
-    limit = max(0.3, float(max_line_sec))
+    max_w = max(3, int(max_words_per_line))
+    max_s = max(0.8, float(max_line_sec))
+
     grouped: list[list[dict]] = []
     current_line: list[dict] = []
     line_start = float(flat_words[0]["start"])
 
-    for w in flat_words:
-        w_start = float(w["start"])
+    for idx, w in enumerate(flat_words):
+        w_text = str(w.get("word", "")).strip()
         w_end = float(w["end"])
-        if current_line and (w_end - line_start) > limit:
+        current_line.append(w)
+
+        if idx + 1 >= len(flat_words):
+            break
+
+        next_start = float(flat_words[idx + 1]["start"])
+        gap_after = max(0.0, next_start - w_end)
+
+        ends_sentence = w_text.endswith((".", "?", "!"))
+        ends_clause_punct = w_text.endswith((",", ";", ":"))
+        has_long_pause = gap_after >= pause_gap_sec
+
+        n_words = len(current_line)
+        span_dur = w_end - line_start
+
+        should_break = False
+        if ends_sentence and n_words >= 2:
+            should_break = True
+        elif (ends_clause_punct or has_long_pause) and n_words >= 3:
+            should_break = True
+        elif n_words >= max_w or span_dur >= max_s:
+            should_break = True
+
+        if should_break:
             grouped.append(current_line)
-            current_line = [w]
-            line_start = w_start
-        else:
-            current_line.append(w)
+            current_line = []
+            line_start = next_start
 
     if current_line:
         grouped.append(current_line)
@@ -493,10 +521,9 @@ def build_svg_prosody_html(
     title_text: str = "",
     intent_note: str = "",
     key_ipa: list[dict] | None = None,
-    x_scale: float = 1.0,
-    pitch_y_scale: float = 1.0,
-    wave_y_scale: float = 1.5,
-    font_px: int = 26,
+    default_pitch_y_scale: float = 1.0,
+    default_wave_y_scale: float = 1.5,
+    font_px: int = 24,
     ninja_sequence: list[float] | None = None,
     standalone_page: bool = False,
 ) -> str:
@@ -520,14 +547,15 @@ def build_svg_prosody_html(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    base_plot_w = 960.0 * float(x_scale)
+    # Base coordinate space sized comfortably for 12-15 words on desktop; responsive Auto Fit scales in JS
+    base_plot_w = 1140.0
     left_m = 74.0
     right_m = 28.0
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    y_span = 110.0 * float(pitch_y_scale)
-    wave_amp_px = 58.0 * float(wave_y_scale)
+    y_span = 110.0
+    base_wave_amp = 58.0
     ipa_sub_px = max(11.0, font_px * 0.56)
     text_block_h = (font_px * 2.35 + ipa_sub_px * 2.4 + 22.0)
     row_h = y_span + text_block_h + 36.0
@@ -599,11 +627,12 @@ def build_svg_prosody_html(
                 f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="0.9" fill-opacity="0.82" style="cursor:pointer;"/>'
             )
 
-        # 2. Midground horizontal reference lines
+        # 2. Midground horizontal reference lines inside scalable pitch group
         y_top = y_floor - y_span
         y_mid = y_floor - y_span * norm_mid
         y_flat_zero = y_floor - y_span * 0.5
         svg_parts.append(
+            f'<g id="pitch_scale_grp_{l_idx}" data-yfloor="{y_floor:.2f}">'
             f'<g class="pitch-ref-layer">'
             f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#CED4DA" stroke-width="1.0" stroke-dasharray="2,3"/>'
             f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
@@ -612,13 +641,71 @@ def build_svg_prosody_html(
             f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#495057" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
             f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
             f'</g>'
+        )
+
+        # Pitch curve inside the same pitch-scalable group
+        p_mask = (p_times >= t_start) & (p_times <= t_end)
+        if np.sum(p_mask) > 2:
+            pt_s = p_times[p_mask]
+            px_s = left_m + (pt_s - t_start) * px_per_sec
+            py_s = y_floor - y_span * p_norm[p_mask]
+            pv_s = p_voiced[p_mask]
+
+            pitch_segs = ['<g class="pitch-curve-layer">']
+            for k in range(len(pt_s) - 1):
+                tm = 0.5 * (pt_s[k] + pt_s[k + 1])
+                is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
+                col = "#F26419" if is_nuc else "#1E8494"
+                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
+                pitch_segs.append(
+                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                    f'stroke="{col}" stroke-width="2.2" stroke-linecap="round"{dash}/>'
+                )
+            pitch_segs.append("</g>")
+            svg_parts.append("".join(pitch_segs))
+        svg_parts.append("</g>")  # close pitch_scale_grp
+
+        svg_parts.append(
             f'<g class="flat-ref-layer" style="display:none;">'
             f'<line x1="{x0:.1f}" y1="{y_flat_zero:.1f}" x2="{x1:.1f}" y2="{y_flat_zero:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
             f'<text x="{x0 - 6:.1f}" y="{y_flat_zero:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">0</text>'
             f'</g>'
         )
 
-        # 3. Foreground words + per-word IPA below each word
+        # 3. Soundwave paths (dynamically updated in JS when Pitch Y or Wave Y changes)
+        w_mask = (s_times >= t_start) & (s_times <= t_end)
+        wave_js_payload = None
+        if np.sum(w_mask) > 10:
+            wt = s_times[w_mask]
+            wa = s_amps[w_mask]
+            step = max(1, len(wt) // 5000)
+            wt_s = wt[::step]
+            wa_s = wa[::step]
+            p_at_w = np.interp(wt_s, p_times, p_norm)
+            wx_s = left_m + (wt_s - t_start) * px_per_sec
+
+            wy_pitch_mod = (y_floor - y_span * default_pitch_y_scale * p_at_w) - (base_wave_amp * default_wave_y_scale) * wa_s
+            wy_flat = y_flat_zero - (base_wave_amp * default_wave_y_scale) * wa_s
+
+            d_wave_mod = " ".join(
+                f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_pitch_mod[k]:.1f}"
+                for k in range(len(wx_s))
+            )
+            d_wave_flat = " ".join(
+                f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_flat[k]:.1f}"
+                for k in range(len(wx_s))
+            )
+            svg_parts.append(
+                f'<path id="wave_mod_{l_idx}" class="wave-mod-layer" d="{d_wave_mod}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62"/>'
+                f'<path id="wave_flat_{l_idx}" class="wave-flat-layer" d="{d_wave_flat}" fill="none" stroke="#1E8494" stroke-width="0.85" stroke-opacity="0.78" style="display:none;"/>'
+            )
+            wave_js_payload = {
+                "xs": [round(float(v), 1) for v in wx_s],
+                "p": [round(float(v), 4) for v in p_at_w],
+                "a": [round(float(v), 4) for v in wa_s],
+            }
+
+        # 4. Foreground words + per-word IPA below each word
         tier_right_x = [-1e9, -1e9]
         for w_item in line_words:
             wx0 = t_to_x(float(w_item["start"]))
@@ -672,53 +759,6 @@ def build_svg_prosody_html(
                 "y1": float(box_bot),
             })
 
-        # 4. Soundwave & Pitch curve
-        w_mask = (s_times >= t_start) & (s_times <= t_end)
-        if np.sum(w_mask) > 10:
-            wt = s_times[w_mask]
-            wa = s_amps[w_mask]
-            step = max(1, len(wt) // 5000)
-            wt_s = wt[::step]
-            wa_s = wa[::step]
-            p_at_w = np.interp(wt_s, p_times, p_norm)
-            wx_s = left_m + (wt_s - t_start) * px_per_sec
-
-            wy_pitch_mod = (y_floor - y_span * p_at_w) - wave_amp_px * wa_s
-            wy_flat = y_flat_zero - wave_amp_px * wa_s
-
-            d_wave_mod = " ".join(
-                f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_pitch_mod[k]:.1f}"
-                for k in range(len(wx_s))
-            )
-            d_wave_flat = " ".join(
-                f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_flat[k]:.1f}"
-                for k in range(len(wx_s))
-            )
-            svg_parts.append(
-                f'<path class="wave-mod-layer" d="{d_wave_mod}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62"/>'
-                f'<path class="wave-flat-layer" d="{d_wave_flat}" fill="none" stroke="#1E8494" stroke-width="0.85" stroke-opacity="0.78" style="display:none;"/>'
-            )
-
-        p_mask = (p_times >= t_start) & (p_times <= t_end)
-        if np.sum(p_mask) > 2:
-            pt_s = p_times[p_mask]
-            px_s = left_m + (pt_s - t_start) * px_per_sec
-            py_s = y_floor - y_span * p_norm[p_mask]
-            pv_s = p_voiced[p_mask]
-
-            pitch_segs = ['<g class="pitch-curve-layer">']
-            for k in range(len(pt_s) - 1):
-                tm = 0.5 * (pt_s[k] + pt_s[k + 1])
-                is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
-                col = "#F26419" if is_nuc else "#1E8494"
-                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
-                pitch_segs.append(
-                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
-                    f'stroke="{col}" stroke-width="2.2" stroke-linecap="round"{dash}/>'
-                )
-            pitch_segs.append("</g>")
-            svg_parts.append("".join(pitch_segs))
-
         # 5. Playhead line & dot
         p_mask = (p_times >= t_start) & (p_times <= t_end)
         if np.sum(p_mask) > 1:
@@ -735,10 +775,14 @@ def build_svg_prosody_html(
                 "idx": l_idx,
                 "t0": float(t_start),
                 "t1": float(t_end),
+                "y_floor": round(float(y_floor), 2),
+                "y_span": round(float(y_span), 2),
+                "base_wave_amp": round(float(base_wave_amp), 2),
+                "y_flat": round(float(y_flat_zero), 2),
                 "ts": [round(float(v), 4) for v in pt_s],
                 "xs": [round(float(v), 2) for v in px_s],
                 "ys": [round(float(v), 2) for v in py_s],
-                "y_flat": round(float(y_flat_zero), 2),
+                "wave": wave_js_payload,
             })
 
     b64_wav = base64.b64encode(wav_bytes).decode("ascii")
@@ -758,10 +802,9 @@ def build_svg_prosody_html(
         f"<div class='words-title'>Pronunciation Focus Words</div><div class='words-grid'>{cards}</div></div>"
     )
 
-    svg_css_width = f"{max(20, int(round(float(x_scale) * 100)))}%"
     svg_markup = (
-        f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" '
-        f'style="display:block;width:{svg_css_width};min-width:{svg_css_width};height:auto;background:#FFFFFF;border-radius:6px;">'
+        f'<svg id="pt_svg" viewBox="0 0 {vb_w} {vb_h}" data-vbw="{vb_w}" '
+        f'style="display:block;width:100%;min-width:100%;height:auto;background:#FFFFFF;border-radius:6px;">'
         + "".join(svg_parts)
         + "</svg>"
     )
@@ -790,19 +833,42 @@ def build_svg_prosody_html(
         <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
         <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
         <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
-        <label class="speed-box">
+
+        <div class="scale-group">
+          <label class="mini-slider" title="Horizontal Zoom">
+            <span>X</span>
+            <input id="pt_xscale" type="range" min="0.2" max="3.0" step="0.05" value="1.0"/>
+            <span id="pt_xscale_val" class="mini-val">1.00x</span>
+          </label>
+          <button id="pt_autofit_btn" type="button" class="mini-btn" title="Fit width to current screen">Auto Fit</button>
+
+          <label class="mini-slider" title="Pitch Vertical Scale">
+            <span>Pitch Y</span>
+            <input id="pt_pyscale" type="range" min="0.4" max="2.2" step="0.1" value="{default_pitch_y_scale:.1f}"/>
+            <span id="pt_pyscale_val" class="mini-val">{default_pitch_y_scale:.1f}x</span>
+          </label>
+
+          <label class="mini-slider" title="Soundwave Vertical Scale">
+            <span>Wave Y</span>
+            <input id="pt_wyscale" type="range" min="0.2" max="3.0" step="0.1" value="{default_wave_y_scale:.1f}"/>
+            <span id="pt_wyscale_val" class="mini-val">{default_wave_y_scale:.1f}x</span>
+          </label>
+        </div>
+
+        <label class="speed-box" title="Playback Speed for Play & Loop">
           <span>Speed</span>
           <input id="pt_speed" type="range" min="0.5" max="2.0" step="0.1" value="1.0" class="speed-slider"/>
           <span id="pt_speed_val" class="speed-val">1.0x</span>
         </label>
       </div>
 
-      <div class="pt-svg-stage">{svg_markup}</div>
+      <div id="pt_svg_stage" class="pt-svg-stage">{svg_markup}</div>
       {words_panel_html}
     </div>
     <script>
     (() => {{
       const audio = document.getElementById("pt_audio");
+      const stage = document.getElementById("pt_svg_stage");
       const svg = document.getElementById("pt_svg");
       const playBtn = document.getElementById("pt_play_btn");
       const seekEl = document.getElementById("pt_seek");
@@ -817,6 +883,14 @@ def build_svg_prosody_html(
       const chkIpa = document.getElementById("chk_ipa");
       const chkWords = document.getElementById("chk_words");
 
+      const xScaleEl = document.getElementById("pt_xscale");
+      const xScaleValEl = document.getElementById("pt_xscale_val");
+      const autoFitBtn = document.getElementById("pt_autofit_btn");
+      const pyScaleEl = document.getElementById("pt_pyscale");
+      const pyScaleValEl = document.getElementById("pt_pyscale_val");
+      const wyScaleEl = document.getElementById("pt_wyscale");
+      const wyScaleValEl = document.getElementById("pt_wyscale_val");
+
       const speedEl = document.getElementById("pt_speed");
       const speedValEl = document.getElementById("pt_speed_val");
       const wordsWrap = document.getElementById("pt_words_wrap");
@@ -824,11 +898,85 @@ def build_svg_prosody_html(
       const LINES = {json.dumps(js_lines)};
       const WORDS = {json.dumps(js_words)};
       const NINJA_SEQ = {json.dumps(seq)};
+      const BASE_VB_W = parseFloat(svg.getAttribute("data-vbw") || "1242");
 
       let ninjaActive = false;
       let ninjaStep = 0;
       let loopActive = false;
       let userTextPref = true;
+      let autoFitLocked = true;
+
+      function applyXScale(val) {{
+        const clamped = Math.max(0.2, Math.min(3.0, val));
+        xScaleEl.value = clamped.toFixed(2);
+        xScaleValEl.textContent = `${{clamped.toFixed(2)}}x`;
+        const pct = `${{Math.round(clamped * 100)}}%`;
+        svg.style.width = pct;
+        svg.style.minWidth = pct;
+      }}
+
+      function runResponsiveAutoFit() {{
+        const stageW = stage ? stage.clientWidth : window.innerWidth;
+        if (!stageW || stageW <= 0) return;
+        // Fit base coordinate width cleanly to current viewport/container width
+        // On narrow mobile screens (< 680px), preserve a readable minimum zoom with horizontal scroll
+        const rawRatio = stageW / BASE_VB_W;
+        const fitScale = stageW < 680 ? Math.max(0.65, rawRatio) : Math.max(0.4, Math.min(2.0, rawRatio));
+        applyXScale(fitScale);
+      }}
+
+      function applyVerticalScales() {{
+        const py = parseFloat(pyScaleEl.value || "1.0") || 1.0;
+        const wy = parseFloat(wyScaleEl.value || "1.5") || 1.5;
+        pyScaleValEl.textContent = `${{py.toFixed(1)}}x`;
+        wyScaleValEl.textContent = `${{wy.toFixed(1)}}x`;
+
+        LINES.forEach(ln => {{
+          const pGrp = document.getElementById("pitch_scale_grp_" + ln.idx);
+          if (pGrp) {{
+            const yf = ln.y_floor;
+            pGrp.setAttribute("transform", `translate(0, ${{yf}}) scale(1, ${{py}}) translate(0, ${{-yf}})`);
+          }}
+
+          if (ln.wave) {{
+            const xs = ln.wave.xs;
+            const ps = ln.wave.p;
+            const as = ln.wave.a;
+            const yf = ln.y_floor;
+            const yspan = ln.y_span * py;
+            const wamp = ln.base_wave_amp * wy;
+            const yflat = ln.y_flat;
+
+            const partsMod = new Array(xs.length);
+            const partsFlat = new Array(xs.length);
+            for (let k = 0; k < xs.length; k++) {{
+              const ym = (yf - yspan * ps[k]) - wamp * as[k];
+              const yfl = yflat - wamp * as[k];
+              partsMod[k] = `${{k === 0 ? "M" : "L"}}${{xs[k]}},${{ym.toFixed(1)}}`;
+              partsFlat[k] = `${{k === 0 ? "M" : "L"}}${{xs[k]}},${{yfl.toFixed(1)}}`;
+            }}
+            const modPath = document.getElementById("wave_mod_" + ln.idx);
+            const flatPath = document.getElementById("wave_flat_" + ln.idx);
+            if (modPath) modPath.setAttribute("d", partsMod.join(" "));
+            if (flatPath) flatPath.setAttribute("d", partsFlat.join(" "));
+          }}
+        }});
+        syncVisuals();
+      }}
+
+      xScaleEl.addEventListener("input", () => {{
+        autoFitLocked = false;
+        applyXScale(parseFloat(xScaleEl.value || "1.0"));
+      }});
+      autoFitBtn.addEventListener("click", () => {{
+        autoFitLocked = true;
+        runResponsiveAutoFit();
+      }});
+      pyScaleEl.addEventListener("input", applyVerticalScales);
+      wyScaleEl.addEventListener("input", applyVerticalScales);
+      window.addEventListener("resize", () => {{
+        if (autoFitLocked) runResponsiveAutoFit();
+      }});
 
       function syncTogglePills() {{
         const pairs = [
@@ -1036,6 +1184,8 @@ def build_svg_prosody_html(
         timeEl.textContent = `${{t.toFixed(1)}}s / ${{dur.toFixed(1)}}s`;
 
         const pOn = chkPitch.checked;
+        const py = parseFloat(pyScaleEl.value || "1.0") || 1.0;
+
         LINES.forEach(ln => {{
           const lineEl = document.getElementById("ph_line_" + ln.idx);
           const dotEl = document.getElementById("ph_dot_" + ln.idx);
@@ -1043,11 +1193,12 @@ def build_svg_prosody_html(
           if (t >= ln.t0 && t <= ln.t1) {{
             const pt = interpXY(ln, t);
             if (pt) {{
+              const scaledY = ln.y_floor - (ln.y_floor - pt.y) * py;
               lineEl.setAttribute("x1", pt.x);
               lineEl.setAttribute("x2", pt.x);
               lineEl.setAttribute("visibility", "visible");
               dotEl.setAttribute("cx", pt.x);
-              dotEl.setAttribute("cy", pOn ? pt.y : ln.y_flat);
+              dotEl.setAttribute("cy", pOn ? scaledY : ln.y_flat);
               dotEl.setAttribute("visibility", "visible");
             }}
           }} else {{
@@ -1094,6 +1245,8 @@ def build_svg_prosody_html(
       ["play", "timeupdate", "seeked", "pause", "loadedmetadata"].forEach(evName => {{
         audio.addEventListener(evName, syncVisuals);
       }});
+      runResponsiveAutoFit();
+      applyVerticalScales();
       applyLayerVisibility();
       syncVisuals();
     }})();
@@ -1113,18 +1266,26 @@ def build_svg_prosody_html(
       .ninja-btn:hover { background: #155e75; }
       .ninja-btn.active { background: #dc2626; border-color: #dc2626; }
       .loop-btn.active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
-      .seek-slider { flex: 1 1 160px; accent-color: #0e7490; cursor: pointer; }
+      .seek-slider { flex: 1 1 140px; accent-color: #0e7490; cursor: pointer; }
       .time-readout { font-size: 12px; font-variant-numeric: tabular-nums; color: #334155; min-width: 78px; text-align: right; }
       .vol-box { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: #334155; }
-      .vol-slider { width: 68px; accent-color: #475569; cursor: pointer; }
+      .vol-slider { width: 64px; accent-color: #475569; cursor: pointer; }
 
-      .pt-bar-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 10px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 10px; }
-      .pill-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; border: 1px solid #cbd5e1; background: #ffffff; color: #475569; font-size: 12.5px; font-weight: 600; cursor: pointer; user-select: none; transition: all 0.15s ease; }
+      .pt-bar-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 7px 10px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 10px; }
+      .pill-toggle { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; border: 1px solid #cbd5e1; background: #ffffff; color: #475569; font-size: 12px; font-weight: 600; cursor: pointer; user-select: none; transition: all 0.15s ease; }
       .pill-toggle input { display: none; }
       .pill-toggle.active { background: #e0f2fe; border-color: #0284c7; color: #0369a1; box-shadow: 0 1px 2px rgba(2,132,199,0.12); }
-      .speed-box { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: #334155; }
-      .speed-slider { width: 105px; accent-color: #0284c7; cursor: pointer; }
-      .speed-val { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; color: #0369a1; }
+
+      .scale-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 3px 8px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; }
+      .mini-slider { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; color: #334155; }
+      .mini-slider input { width: 66px; accent-color: #0e7490; cursor: pointer; }
+      .mini-val { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; color: #0e7490; font-size: 11px; }
+      .mini-btn { padding: 3px 8px; border-radius: 5px; border: 1px solid #94a3b8; background: #f8fafc; color: #0f172a; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .mini-btn:hover { background: #e2e8f0; }
+
+      .speed-box { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 999px; font-size: 12px; font-weight: 600; color: #334155; }
+      .speed-slider { width: 85px; accent-color: #0284c7; cursor: pointer; }
+      .speed-val { min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; color: #0369a1; }
 
       .pt-svg-stage { width: 100%; overflow-x: auto; }
       .words-wrap { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e2e8f0; }
@@ -1413,46 +1574,30 @@ def main() -> None:
         key="btn_dl_clip_wav",
     )
 
-    # Layout / scale sliders (toggles & speed live inside the embedded HTML player)
-    s1, s2, s3, s4, s5 = st.columns(5)
-    x_scale = s1.slider(
-        "横スケール",
-        min_value=0.1,
-        max_value=3.0,
-        value=1.0,
-        step=0.1,
-        key="tutor_x_scale",
-    )
-    pitch_y_scale = s2.slider(
-        "Pitch縦スケール",
-        min_value=0.5,
-        max_value=2.0,
-        value=1.0,
-        step=0.1,
-        key="tutor_pitch_y_scale",
-    )
-    wave_y_scale = s3.slider(
-        "音波縦スケール",
-        min_value=0.2,
-        max_value=3.0,
-        value=1.5,
-        step=0.1,
-        key="tutor_wave_y_scale",
-    )
-    font_px = s4.slider(
+    # Line-breaking & typography controls (X / Pitch Y / Wave Y live inside the HTML player)
+    s1, s2, s3 = st.columns(3)
+    font_px = s1.slider(
         "文字サイズ",
         min_value=14,
         max_value=40,
-        value=26,
+        value=24,
         step=1,
         key="tutor_font_px",
     )
-    max_line_sec = s5.slider(
-        "1行の長さ(秒)",
-        min_value=0.6,
-        max_value=6.0,
-        value=2.0,
-        step=0.1,
+    max_words_line = s2.slider(
+        "1行の最大語数（ポーズ・句読点で自動改行）",
+        min_value=6,
+        max_value=20,
+        value=14,
+        step=1,
+        key="tutor_max_words_line",
+    )
+    max_line_sec = s3.slider(
+        "1行の最大秒数",
+        min_value=1.0,
+        max_value=8.0,
+        value=4.2,
+        step=0.2,
         key="tutor_max_line_sec",
     )
 
@@ -1469,8 +1614,9 @@ def main() -> None:
             }
             st.session_state["tutor_analysis_cache"][analysis_key] = cached_analysis
 
-        regrouped_lines = regroup_lines_by_max_duration(
+        regrouped_lines = regroup_lines_smart(
             cached_analysis["aligned_lines"],
+            max_words_per_line=max_words_line,
             max_line_sec=max_line_sec,
         )
 
@@ -1482,15 +1628,12 @@ def main() -> None:
             title_text=hdr_title,
             intent_note=plan.get("intent_note", ""),
             key_ipa=plan.get("key_ipa", []),
-            x_scale=x_scale,
-            pitch_y_scale=pitch_y_scale,
-            wave_y_scale=wave_y_scale,
             font_px=font_px,
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=False,
         )
         n_lines = max(1, len(regrouped_lines))
-        est_h = int(max(680, (245 * pitch_y_scale) * n_lines + 230))
+        est_h = int(max(680, 260 * n_lines + 230))
         st.iframe(preview_html, height=est_h)
 
         handout_html = build_svg_prosody_html(
@@ -1500,15 +1643,12 @@ def main() -> None:
             title_text=hdr_title,
             intent_note=plan.get("intent_note", ""),
             key_ipa=plan.get("key_ipa", []),
-            x_scale=x_scale,
-            pitch_y_scale=pitch_y_scale,
-            wave_y_scale=wave_y_scale,
             font_px=font_px,
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=True,
         )
         st.download_button(
-            label="📄 生徒配布用 HTML をダウンロード（Play Ninja / Loop 内蔵）",
+            label="📄 生徒配布用 HTML をダウンロード（Auto Fit / X・Pitch Y・Wave Y / Play Ninja 内蔵）",
             data=handout_html.encode("utf-8"),
             file_name=f"prosody_handout_{st.session_state['tutor_active_key']}.html",
             mime="text/html",

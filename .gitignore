@@ -88,3 +88,4 @@ temp.ipynb
 *word_raw_cache.csv
 
 .streamlit/secrets.toml
+.api_usage_log.json
