@@ -62,19 +62,19 @@ SNAPSHOT_DIR = APP_DIR / "saved_snapshots"
 
 VOICE_CATALOG: dict[str, dict[str, str]] = {
     "US (Conversational)": {
-        "Roger (US)": "CwhRBWXzGAHq8TQ4Fs17",
-        "Jessica (US)": "cgSgspJ2msm6clMCkdW9",
-        "Eric (US)": "cjVigY5qzO86Huf0OWal",
+        "Mark (US, M)": "1SM7GgM6IMuvQlz2BwM3",
+        "Jessica (US, F)": "cgSgspJ2msm6clMCkdW9",
+        "Adam (US, M)": "s3TPKV1kjDlVtZbl4Ksh",
     },
     "UK (Conversational)": {
-        "Archer (UK)": "Fahco4VZzobUeiPqni1S",
-        "Blondie (UK)": "exsUS4vynmxd379XN4yO",
-        "Tyler (UK)": "uiwrDUnxv7K5Wwe9eO35",
+        "Archer (UK, M)": "Fahco4VZzobUeiPqni1S",
+        "Alana (UK, F)": "GNNHfA70qSrbkQtRy6bh",
+        "Ollie (UK, M)": "jRAAK67SEFE9m7ci5DhD",
     },
 }
 
 MAX_WINDOW_SEC = 30.0
-FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6] + [round(0.7 + 0.1 * i, 1) for i in range(14)]  # 0.6x x3, 0.7x..2.0x (17 steps)
+FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6] + [round(0.7 + 0.1 * i, 1) for i in range(14)]
 
 COMMON_WORD_IPA_FALLBACK: dict[str, str] = {
     "i": "/aɪ/",
@@ -208,11 +208,11 @@ def restore_snapshot_into_session(snapshot_bytes: bytes) -> str:
 
     ui = data.get("ui_settings", {})
     if "font_px" in ui:
-        st.session_state["tutor_font_px"] = int(ui["font_px"])
+        st.session_state["tutor_font_px"] = int(max(14, min(40, int(ui["font_px"]))))
     if "max_words_line" in ui:
-        st.session_state["tutor_max_words_line"] = int(ui["max_words_line"])
+        st.session_state["tutor_max_words_line"] = int(max(6, min(20, int(ui["max_words_line"]))))
     if "max_line_sec" in ui:
-        st.session_state["tutor_max_line_sec"] = float(ui["max_line_sec"])
+        st.session_state["tutor_max_line_sec"] = float(max(1.0, min(8.0, float(ui["max_line_sec"]))))
 
     st.session_state["tutor_active_key"] = key_hash
     st.session_state["last_gemini_usage"] = {
@@ -926,518 +926,25 @@ def build_svg_prosody_html(
 
     ninja_hover = "Ninja Sequence: " + " → ".join(f"{r:.1f}x" for r in seq) + f" ({len(seq)} steps · 1.0x+ hides text)"
 
-    body_html = f"""
-    <div class="pt-card">
-      <audio id="pt_audio" preload="metadata" src="data:audio/wav;base64,{b64_wav}"></audio>
-
-      <div class="pt-bar-top">
-        <button id="pt_play_btn" type="button" class="ctrl-btn primary-btn">▶ Play</button>
-        <input id="pt_seek" type="range" min="0" max="1000" value="0" class="seek-slider" aria-label="Seek"/>
-        <span id="pt_time" class="time-readout">0.0s / 0.0s</span>
-        <label class="vol-box" title="Volume">
-          <span>Vol</span>
-          <input id="pt_vol" type="range" min="0" max="1" step="0.02" value="1" class="vol-slider"/>
-        </label>
-        <button id="pt_ninja_btn" type="button" class="ctrl-btn ninja-btn" title="{_svg_escape(ninja_hover)}">🥷 Play Ninja</button>
-        <button id="pt_loop_btn" type="button" class="ctrl-btn loop-btn" title="Infinite Loop / Stop">∞ Loop</button>
-      </div>
-
-      <div class="pt-bar-sub">
-        <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
-        <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
-        <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
-        <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
-        <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
-
-        <div class="scale-group">
-          <label class="mini-slider" title="Horizontal Zoom">
-            <span>X</span>
-            <input id="pt_xscale" type="range" min="0.2" max="3.0" step="0.05" value="1.0"/>
-            <span id="pt_xscale_val" class="mini-val">1.00x</span>
-          </label>
-          <button id="pt_autofit_btn" type="button" class="mini-btn" title="Fit width to current screen">Auto Fit</button>
-
-          <label class="mini-slider" title="Pitch Vertical Scale">
-            <span>Pitch Y</span>
-            <input id="pt_pyscale" type="range" min="0.4" max="2.2" step="0.1" value="{default_pitch_y_scale:.1f}"/>
-            <span id="pt_pyscale_val" class="mini-val">{default_pitch_y_scale:.1f}x</span>
-          </label>
-
-          <label class="mini-slider" title="Soundwave Vertical Scale">
-            <span>Wave Y</span>
-            <input id="pt_wyscale" type="range" min="0.2" max="3.0" step="0.1" value="{default_wave_y_scale:.1f}"/>
-            <span id="pt_wyscale_val" class="mini-val">{default_wave_y_scale:.1f}x</span>
-          </label>
-        </div>
-
-        <label class="speed-box" title="Playback Speed for Play & Loop">
-          <span>Speed</span>
-          <input id="pt_speed" type="range" min="0.5" max="2.0" step="0.1" value="1.0" class="speed-slider"/>
-          <span id="pt_speed_val" class="speed-val">1.0x</span>
-        </label>
-      </div>
-
-      <div id="pt_svg_stage" class="pt-svg-stage">{svg_markup}</div>
-      {words_panel_html}
-    </div>
-    
-    <div id="pt_ninja_float" class="ninja-float-wrap" aria-live="polite">
-        <div class="ninja-float-inner">
-          <button id="pt_steps_btn" type="button" class="ninja-steps-btn">Steps ▾</button>
-          <div id="pt_steps_popover" class="ninja-steps-popover" role="menu"></div>
-        </div>
-    </div>
-    
-    <script>
-    (() => {{
-      const audio = document.getElementById("pt_audio");
-      const stage = document.getElementById("pt_svg_stage");
-      const svg = document.getElementById("pt_svg");
-      const playBtn = document.getElementById("pt_play_btn");
-      const seekEl = document.getElementById("pt_seek");
-      const timeEl = document.getElementById("pt_time");
-      const volEl = document.getElementById("pt_vol");
-      const ninjaBtn = document.getElementById("pt_ninja_btn");
-      const loopBtn = document.getElementById("pt_loop_btn");
-      const ninjaFloat = document.getElementById("pt_ninja_float");
-      const stepsBtn = document.getElementById("pt_steps_btn");
-      const stepsPopover = document.getElementById("pt_steps_popover");
-
-      const chkPitch = document.getElementById("chk_pitch");
-      const chkWave = document.getElementById("chk_wave");
-      const chkText = document.getElementById("chk_text");
-      const chkIpa = document.getElementById("chk_ipa");
-      const chkWords = document.getElementById("chk_words");
-
-      const xScaleEl = document.getElementById("pt_xscale");
-      const xScaleValEl = document.getElementById("pt_xscale_val");
-      const autoFitBtn = document.getElementById("pt_autofit_btn");
-      const pyScaleEl = document.getElementById("pt_pyscale");
-      const pyScaleValEl = document.getElementById("pt_pyscale_val");
-      const wyScaleEl = document.getElementById("pt_wyscale");
-      const wyScaleValEl = document.getElementById("pt_wyscale_val");
-
-      const speedEl = document.getElementById("pt_speed");
-      const speedValEl = document.getElementById("pt_speed_val");
-      const wordsWrap = document.getElementById("pt_words_wrap");
-
-      const LINES = {json.dumps(js_lines)};
-      const WORDS = {json.dumps(js_words)};
-      const NINJA_SEQ = {json.dumps(seq)};
-      const BASE_VB_W = parseFloat(svg.getAttribute("data-vbw") || "1242");
-
-      let ninjaActive = false;
-      let ninjaStep = 0;
-      let loopActive = false;
-      let userTextPref = true;
-      let autoFitLocked = true;
-      let stepsMenuOpen = false;
-
-      function applyXScale(val) {{
-        const clamped = Math.max(0.2, Math.min(3.0, val));
-        xScaleEl.value = clamped.toFixed(2);
-        xScaleValEl.textContent = `${{clamped.toFixed(2)}}x`;
-        const pct = `${{Math.round(clamped * 100)}}%`;
-        svg.style.width = pct;
-        svg.style.minWidth = pct;
-      }}
-
-      function runResponsiveAutoFit() {{
-        const stageW = stage ? stage.clientWidth : window.innerWidth;
-        if (!stageW || stageW <= 0) return;
-        const rawRatio = stageW / BASE_VB_W;
-        const fitScale = stageW < 680 ? Math.max(0.65, rawRatio) : Math.max(0.4, Math.min(2.0, rawRatio));
-        applyXScale(fitScale);
-      }}
-
-      function applyVerticalScales() {{
-        const py = parseFloat(pyScaleEl.value || "1.0") || 1.0;
-        const wy = parseFloat(wyScaleEl.value || "1.5") || 1.5;
-        pyScaleValEl.textContent = `${{py.toFixed(1)}}x`;
-        wyScaleValEl.textContent = `${{wy.toFixed(1)}}x`;
-
-        LINES.forEach(ln => {{
-          const pGrp = document.getElementById("pitch_scale_grp_" + ln.idx);
-          if (pGrp) {{
-            const yf = ln.y_floor;
-            pGrp.setAttribute("transform", `translate(0, ${{yf}}) scale(1, ${{py}}) translate(0, ${{-yf}})`);
-          }}
-
-          if (ln.wave) {{
-            const xs = ln.wave.xs;
-            const ps = ln.wave.p;
-            const as = ln.wave.a;
-            const yf = ln.y_floor;
-            const yspan = ln.y_span * py;
-            const wamp = ln.base_wave_amp * wy;
-            const yflat = ln.y_flat;
-
-            const partsMod = new Array(xs.length);
-            const partsFlat = new Array(xs.length);
-            for (let k = 0; k < xs.length; k++) {{
-              const ym = (yf - yspan * ps[k]) - wamp * as[k];
-              const yfl = yflat - wamp * as[k];
-              partsMod[k] = `${{k === 0 ? "M" : "L"}}${{xs[k]}},${{ym.toFixed(1)}}`;
-              partsFlat[k] = `${{k === 0 ? "M" : "L"}}${{xs[k]}},${{yfl.toFixed(1)}}`;
-            }}
-            const modPath = document.getElementById("wave_mod_" + ln.idx);
-            const flatPath = document.getElementById("wave_flat_" + ln.idx);
-            if (modPath) modPath.setAttribute("d", partsMod.join(" "));
-            if (flatPath) flatPath.setAttribute("d", partsFlat.join(" "));
-          }}
-        }});
-        syncVisuals();
-      }}
-
-      xScaleEl.addEventListener("input", () => {{
-        autoFitLocked = false;
-        applyXScale(parseFloat(xScaleEl.value || "1.0"));
-      }});
-      autoFitBtn.addEventListener("click", () => {{
-        autoFitLocked = true;
-        runResponsiveAutoFit();
-      }});
-      pyScaleEl.addEventListener("input", applyVerticalScales);
-      wyScaleEl.addEventListener("input", applyVerticalScales);
-      window.addEventListener("resize", () => {{
-        if (autoFitLocked) runResponsiveAutoFit();
-      }});
-
-      function syncTogglePills() {{
-        const pairs = [
-          [chkPitch, document.getElementById("lbl_pitch")],
-          [chkWave, document.getElementById("lbl_wave")],
-          [chkText, document.getElementById("lbl_text")],
-          [chkIpa, document.getElementById("lbl_ipa")],
-          [chkWords, document.getElementById("lbl_words")],
-        ];
-        pairs.forEach(([chk, lbl]) => {{
-          if (!chk || !lbl) return;
-          if (chk.checked) lbl.classList.add("active");
-          else lbl.classList.remove("active");
-        }});
-      }}
-
-      function applyLayerVisibility() {{
-        syncTogglePills();
-        const pOn = chkPitch.checked;
-        const wOn = chkWave.checked;
-        const tOn = chkText.checked;
-        const iOn = chkIpa.checked;
-        const woOn = chkWords.checked;
-
-        svg.querySelectorAll(".pitch-curve-layer, .pitch-ref-layer").forEach(el => {{
-          el.style.display = pOn ? "inline" : "none";
-        }});
-        svg.querySelectorAll(".flat-ref-layer").forEach(el => {{
-          el.style.display = (!pOn && wOn) ? "inline" : "none";
-        }});
-        svg.querySelectorAll(".wave-mod-layer").forEach(el => {{
-          el.style.display = (wOn && pOn) ? "inline" : "none";
-        }});
-        svg.querySelectorAll(".wave-flat-layer").forEach(el => {{
-          el.style.display = (wOn && !pOn) ? "inline" : "none";
-        }});
-        svg.querySelectorAll(".text-layer").forEach(el => {{
-          el.style.display = tOn ? "inline" : "none";
-        }});
-        svg.querySelectorAll(".ipa-layer").forEach(el => {{
-          el.style.display = (tOn && iOn) ? "inline" : "none";
-        }});
-        if (wordsWrap) {{
-          wordsWrap.style.display = woOn ? "block" : "none";
-        }}
-      }}
-
-      [chkPitch, chkWave, chkIpa, chkWords].forEach(el => {{
-        if (el) el.addEventListener("change", applyLayerVisibility);
-      }});
-      if (chkText) {{
-        chkText.addEventListener("change", () => {{
-          userTextPref = chkText.checked;
-          applyLayerVisibility();
-        }});
-      }}
-
-      function getManualSpeed() {{
-        return parseFloat(speedEl.value || "1.0") || 1.0;
-      }}
-
-      speedEl.addEventListener("input", () => {{
-        const r = getManualSpeed();
-        speedValEl.textContent = `${{r.toFixed(1)}}x`;
-        if (!ninjaActive) {{
-          audio.playbackRate = r;
-        }}
-      }});
-
-      volEl.addEventListener("input", () => {{
-        audio.volume = parseFloat(volEl.value || "1.0");
-      }});
-
-      function setStepsPopoverOpen(open) {{
-        stepsMenuOpen = open;
-        if (stepsPopover) {{
-          stepsPopover.classList.toggle("open", stepsMenuOpen);
-        }}
-      }}
-
-      function renderNinjaStepsMenu() {{
-        if (!stepsPopover) return;
-        stepsPopover.innerHTML = "";
-        NINJA_SEQ.forEach((rate, sIdx) => {{
-          const ccLabel = rate < 1.0 ? "CC on" : "CC off";
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "ninja-step-item" + (ninjaActive && sIdx === ninjaStep ? " current" : "");
-          btn.innerHTML = `<span>#${{sIdx + 1}} · ${{rate.toFixed(1)}}x</span><span class="ninja-cc-tag">${{ccLabel}}</span>`;
-          btn.addEventListener("click", (ev) => {{
-            ev.stopPropagation();
-            if (!ninjaActive) {{
-              setLoopState(false);
-              userTextPref = chkText.checked;
-              ninjaActive = true;
-              ninjaBtn.textContent = "⏹ Stop Ninja";
-              ninjaBtn.classList.add("active");
-              if (ninjaFloat) ninjaFloat.classList.add("visible");
-            }}
-            runNinjaStep(sIdx);
-          }});
-          stepsPopover.appendChild(btn);
-        }});
-      }}
-
-      if (stepsBtn) {{
-        stepsBtn.addEventListener("click", (ev) => {{
-          ev.stopPropagation();
-          setStepsPopoverOpen(!stepsMenuOpen);
-        }});
-      }}
-
-      document.addEventListener("click", (ev) => {{
-        if (stepsMenuOpen && stepsPopover && !stepsPopover.contains(ev.target) && ev.target !== stepsBtn) {{
-          setStepsPopoverOpen(false);
-        }}
-      }});
-
-      function stopNinja() {{
-        ninjaActive = false;
-        ninjaBtn.textContent = "🥷 Play Ninja";
-        ninjaBtn.classList.remove("active");
-        if (ninjaFloat) ninjaFloat.classList.remove("visible");
-        setStepsPopoverOpen(false);
-        audio.playbackRate = getManualSpeed();
-        chkText.checked = userTextPref;
-        applyLayerVisibility();
-      }}
-
-      function setLoopState(enabled) {{
-        loopActive = enabled;
-        if (loopActive) {{
-          loopBtn.textContent = "⏹ Stop Loop";
-          loopBtn.classList.add("active");
-        }} else {{
-          loopBtn.textContent = "∞ Loop";
-          loopBtn.classList.remove("active");
-        }}
-      }}
-
-      function runNinjaStep(sIdx) {{
-        if (!ninjaActive) return;
-        if (sIdx >= NINJA_SEQ.length) {{
-          stopNinja();
-          playBtn.textContent = "▶ Play";
-          return;
-        }}
-        ninjaStep = sIdx;
-        const rate = NINJA_SEQ[sIdx];
-        chkText.checked = rate >= 1.0 ? false : userTextPref;
-        applyLayerVisibility();
-        if (stepsBtn) {{
-          stepsBtn.textContent = `Steps (${{sIdx + 1}}/${{NINJA_SEQ.length}} · ${{rate.toFixed(1)}}x) ▾`;
-        }}
-        renderNinjaStepsMenu();
-        audio.playbackRate = rate;
-        audio.currentTime = 0;
-        audio.play();
-        playBtn.textContent = "⏸ Pause";
-        requestAnimationFrame(syncVisuals);
-      }}
-
-      ninjaBtn.addEventListener("click", () => {{
-        if (ninjaActive) {{
-          audio.pause();
-          stopNinja();
-          playBtn.textContent = "▶ Play";
-        }} else {{
-          setLoopState(false);
-          userTextPref = chkText.checked;
-          ninjaActive = true;
-          ninjaBtn.textContent = "⏹ Stop Ninja";
-          ninjaBtn.classList.add("active");
-          if (ninjaFloat) ninjaFloat.classList.add("visible");
-          renderNinjaStepsMenu();
-          runNinjaStep(0);
-        }}
-      }});
-
-      loopBtn.addEventListener("click", () => {{
-        if (loopActive) {{
-          setLoopState(false);
-          audio.pause();
-          playBtn.textContent = "▶ Play";
-        }} else {{
-          if (ninjaActive) stopNinja();
-          setLoopState(true);
-          audio.playbackRate = getManualSpeed();
-          audio.currentTime = 0;
-          audio.play();
-          playBtn.textContent = "⏸ Pause";
-          requestAnimationFrame(syncVisuals);
-        }}
-      }});
-
-      playBtn.addEventListener("click", () => {{
-        if (audio.paused) {{
-          if (!ninjaActive) {{
-            audio.playbackRate = getManualSpeed();
-          }}
-          audio.play();
-          playBtn.textContent = "⏸ Pause";
-          requestAnimationFrame(syncVisuals);
-        }} else {{
-          audio.pause();
-          if (ninjaActive) stopNinja();
-          playBtn.textContent = "▶ Play";
-        }}
-      }});
-
-      seekEl.addEventListener("input", () => {{
-        const dur = audio.duration || 0;
-        if (dur > 0) {{
-          audio.currentTime = (parseFloat(seekEl.value) / 1000) * dur;
-          syncVisuals();
-        }}
-      }});
-
-      audio.addEventListener("ended", () => {{
-        if (ninjaActive) {{
-          setTimeout(() => runNinjaStep(ninjaStep + 1), 300);
-          return;
-        }}
-        if (loopActive) {{
-          audio.playbackRate = getManualSpeed();
-          audio.currentTime = 0;
-          audio.play();
-          playBtn.textContent = "⏸ Pause";
-          requestAnimationFrame(syncVisuals);
-          return;
-        }}
-        playBtn.textContent = "▶ Play";
-      }});
-
-      function interpXY(line, t) {{
-        const ts = line.ts;
-        if (!ts || ts.length === 0) return null;
-        if (t <= ts[0]) return {{ x: line.xs[0], y: line.ys[0] }};
-        if (t >= ts[ts.length - 1]) return {{ x: line.xs[ts.length - 1], y: line.ys[ts.length - 1] }};
-        let lo = 0, hi = ts.length - 1;
-        while (hi - lo > 1) {{
-          const mid = (lo + hi) >> 1;
-          if (ts[mid] <= t) lo = mid; else hi = mid;
-        }}
-        const a = (t - ts[lo]) / Math.max(ts[hi] - ts[lo], 1e-6);
-        return {{
-          x: line.xs[lo] + a * (line.xs[hi] - line.xs[lo]),
-          y: line.ys[lo] + a * (line.ys[hi] - line.ys[lo])
-        }};
-      }}
-
-      function syncVisuals() {{
-        const t = audio.currentTime || 0;
-        const dur = audio.duration || 0;
-        if (dur > 0) {{
-          seekEl.value = String(Math.round((t / dur) * 1000));
-        }}
-        timeEl.textContent = `${{t.toFixed(1)}}s / ${{dur.toFixed(1)}}s`;
-
-        const pOn = chkPitch.checked;
-        const py = parseFloat(pyScaleEl.value || "1.0") || 1.0;
-
-        LINES.forEach(ln => {{
-          const lineEl = document.getElementById("ph_line_" + ln.idx);
-          const dotEl = document.getElementById("ph_dot_" + ln.idx);
-          if (!lineEl || !dotEl) return;
-          if (t >= ln.t0 && t <= ln.t1) {{
-            const pt = interpXY(ln, t);
-            if (pt) {{
-              const scaledY = ln.y_floor - (ln.y_floor - pt.y) * py;
-              lineEl.setAttribute("x1", pt.x);
-              lineEl.setAttribute("x2", pt.x);
-              lineEl.setAttribute("visibility", "visible");
-              dotEl.setAttribute("cx", pt.x);
-              dotEl.setAttribute("cy", pOn ? scaledY : ln.y_flat);
-              dotEl.setAttribute("visibility", "visible");
-            }}
-          }} else {{
-            lineEl.setAttribute("visibility", "hidden");
-            dotEl.setAttribute("visibility", "hidden");
-          }}
-        }});
-
-        svg.querySelectorAll(".word-label").forEach(el => {{
-          const w0 = parseFloat(el.getAttribute("data-t0") || "0");
-          const w1 = parseFloat(el.getAttribute("data-t1") || "0");
-          if (!audio.paused && t >= w0 && t <= w1) {{
-            el.setAttribute("text-decoration", "underline");
-          }} else {{
-            el.removeAttribute("text-decoration");
-          }}
-        }});
-
-        if (!audio.paused && !audio.ended) {{
-          requestAnimationFrame(syncVisuals);
-        }}
-      }}
-
-      svg.addEventListener("click", (ev) => {{
-        const ctm = svg.getScreenCTM();
-        if (!ctm) return;
-        const pt = svg.createSVGPoint();
-        pt.x = ev.clientX;
-        pt.y = ev.clientY;
-        const loc = pt.matrixTransform(ctm.inverse());
-        for (const w of WORDS) {{
-          if (loc.x >= w.x0 && loc.x <= w.x1 && loc.y >= w.y0 && loc.y <= w.y1) {{
-            if (ninjaActive) stopNinja();
-            audio.playbackRate = getManualSpeed();
-            audio.currentTime = Math.max(0, w.t0 - 0.02);
-            audio.play();
-            playBtn.textContent = "⏸ Pause";
-            requestAnimationFrame(syncVisuals);
-            return;
-          }}
-        }}
-      }});
-
-      ["play", "timeupdate", "seeked", "pause", "loadedmetadata"].forEach(evName => {{
-        audio.addEventListener(evName, syncVisuals);
-      }});
-      runResponsiveAutoFit();
-      applyVerticalScales();
-      applyLayerVisibility();
-      syncVisuals();
-    }})();
-    </script>
-    """
-
     style_css = """
     <style>
       body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 6px; background: #0f172a; }
       .pt-card { position: relative; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px; box-sizing: border-box; }
+
+      .pt-sticky-header {
+        position: sticky;
+        top: 0;
+        z-index: 35;
+        background: #ffffff;
+        padding-top: 4px;
+        padding-bottom: 6px;
+        border-bottom: 1px solid #e2e8f0;
+        margin-bottom: 8px;
+      }
+
       .ninja-float-wrap {
         position: fixed;
-        top: 136px;
+        top: 124px;
         right: 24px;
         z-index: 999;
         display: none;
@@ -1447,7 +954,7 @@ def build_svg_prosody_html(
       .ninja-float-wrap.visible { display: flex; }
       .ninja-float-inner { position: relative; }
       .ninja-steps-btn {
-        padding: 6px 13px;
+        padding: 5px 12px;
         border-radius: 999px;
         border: 1px solid #0e7490;
         background: rgba(15, 23, 42, 0.94);
@@ -1461,7 +968,7 @@ def build_svg_prosody_html(
       .ninja-steps-popover {
         display: none;
         position: absolute;
-        top: 38px;
+        top: 36px;
         right: 0;
         width: 220px;
         max-height: 280px;
@@ -1493,7 +1000,7 @@ def build_svg_prosody_html(
       .vol-box { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: #334155; }
       .vol-slider { width: 64px; accent-color: #475569; cursor: pointer; }
 
-      .pt-bar-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 7px 10px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 10px; }
+      .pt-bar-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 7px 10px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px; }
       .pill-toggle { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; border: 1px solid #cbd5e1; background: #ffffff; color: #475569; font-size: 12px; font-weight: 600; cursor: pointer; user-select: none; transition: all 0.15s ease; }
       .pill-toggle input { display: none; }
       .pill-toggle.active { background: #e0f2fe; border-color: #0284c7; color: #0369a1; box-shadow: 0 1px 2px rgba(2,132,199,0.12); }
@@ -1509,7 +1016,12 @@ def build_svg_prosody_html(
       .speed-slider { width: 85px; accent-color: #0284c7; cursor: pointer; }
       .speed-val { min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; color: #0369a1; }
 
-      .pt-svg-stage { width: 100%; overflow-x: auto; }
+      .pt-svg-stage {
+        width: 100%;
+        max-height: 620px;
+        overflow-x: auto;
+        overflow-y: auto;
+      }
       .words-wrap { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e2e8f0; }
       .words-title { font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; }
       .words-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
@@ -1528,51 +1040,53 @@ def build_svg_prosody_html(
       </div>
       <audio id="pt_audio" preload="metadata" src="data:audio/wav;base64,{b64_wav}"></audio>
 
-      <div class="pt-bar-top">
-        <button id="pt_play_btn" type="button" class="ctrl-btn primary-btn">▶ Play</button>
-        <input id="pt_seek" type="range" min="0" max="1000" value="0" class="seek-slider" aria-label="Seek"/>
-        <span id="pt_time" class="time-readout">0.0s / 0.0s</span>
-        <label class="vol-box" title="Volume">
-          <span>Vol</span>
-          <input id="pt_vol" type="range" min="0" max="1" step="0.02" value="1" class="vol-slider"/>
-        </label>
-        <button id="pt_ninja_btn" type="button" class="ctrl-btn ninja-btn" title="{_svg_escape(ninja_hover)}">🥷 Play Ninja</button>
-        <button id="pt_loop_btn" type="button" class="ctrl-btn loop-btn" title="Infinite Loop / Stop">∞ Loop</button>
-      </div>
-
-      <div class="pt-bar-sub">
-        <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
-        <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
-        <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
-        <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
-        <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
-
-        <div class="scale-group">
-          <label class="mini-slider" title="Horizontal Zoom">
-            <span>X</span>
-            <input id="pt_xscale" type="range" min="0.2" max="3.0" step="0.05" value="1.0"/>
-            <span id="pt_xscale_val" class="mini-val">1.00x</span>
+      <div class="pt-sticky-header">
+        <div class="pt-bar-top">
+          <button id="pt_play_btn" type="button" class="ctrl-btn primary-btn">▶ Play</button>
+          <input id="pt_seek" type="range" min="0" max="1000" value="0" class="seek-slider" aria-label="Seek"/>
+          <span id="pt_time" class="time-readout">0.0s / 0.0s</span>
+          <label class="vol-box" title="Volume">
+            <span>Vol</span>
+            <input id="pt_vol" type="range" min="0" max="1" step="0.02" value="1" class="vol-slider"/>
           </label>
-          <button id="pt_autofit_btn" type="button" class="mini-btn" title="Fit width to current screen">Auto Fit</button>
-
-          <label class="mini-slider" title="Pitch Vertical Scale">
-            <span>Pitch Y</span>
-            <input id="pt_pyscale" type="range" min="0.4" max="2.2" step="0.1" value="{default_pitch_y_scale:.1f}"/>
-            <span id="pt_pyscale_val" class="mini-val">{default_pitch_y_scale:.1f}x</span>
-          </label>
-
-          <label class="mini-slider" title="Soundwave Vertical Scale">
-            <span>Wave Y</span>
-            <input id="pt_wyscale" type="range" min="0.2" max="3.0" step="0.1" value="{default_wave_y_scale:.1f}"/>
-            <span id="pt_wyscale_val" class="mini-val">{default_wave_y_scale:.1f}x</span>
-          </label>
+          <button id="pt_ninja_btn" type="button" class="ctrl-btn ninja-btn" title="{_svg_escape(ninja_hover)}">🥷 Play Ninja</button>
+          <button id="pt_loop_btn" type="button" class="ctrl-btn loop-btn" title="Infinite Loop / Stop">∞ Loop</button>
         </div>
 
-        <label class="speed-box" title="Playback Speed for Play & Loop">
-          <span>Speed</span>
-          <input id="pt_speed" type="range" min="0.5" max="2.0" step="0.1" value="1.0" class="speed-slider"/>
-          <span id="pt_speed_val" class="speed-val">1.0x</span>
-        </label>
+        <div class="pt-bar-sub">
+          <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
+          <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
+          <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
+          <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
+          <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
+
+          <div class="scale-group">
+            <label class="mini-slider" title="Horizontal Zoom">
+              <span>X</span>
+              <input id="pt_xscale" type="range" min="0.2" max="3.0" step="0.05" value="1.0"/>
+              <span id="pt_xscale_val" class="mini-val">1.00x</span>
+            </label>
+            <button id="pt_autofit_btn" type="button" class="mini-btn" title="Fit width to current screen">Auto Fit</button>
+
+            <label class="mini-slider" title="Pitch Vertical Scale">
+              <span>Pitch Y</span>
+              <input id="pt_pyscale" type="range" min="0.4" max="2.2" step="0.1" value="{default_pitch_y_scale:.1f}"/>
+              <span id="pt_pyscale_val" class="mini-val">{default_pitch_y_scale:.1f}x</span>
+            </label>
+
+            <label class="mini-slider" title="Soundwave Vertical Scale">
+              <span>Wave Y</span>
+              <input id="pt_wyscale" type="range" min="0.2" max="3.0" step="0.1" value="{default_wave_y_scale:.1f}"/>
+              <span id="pt_wyscale_val" class="mini-val">{default_wave_y_scale:.1f}x</span>
+            </label>
+          </div>
+
+          <label class="speed-box" title="Playback Speed for Play & Loop">
+            <span>Speed</span>
+            <input id="pt_speed" type="range" min="0.5" max="2.0" step="0.1" value="1.0" class="speed-slider"/>
+            <span id="pt_speed_val" class="speed-val">1.0x</span>
+          </label>
+        </div>
       </div>
 
       <div id="pt_svg_stage" class="pt-svg-stage">{svg_markup}</div>
@@ -2037,6 +1551,9 @@ def main() -> None:
     st.session_state.setdefault("tutor_analysis_cache", {})
     st.session_state.setdefault("tutor_active_key", "")
     st.session_state.setdefault("whisper_draft_text", "")
+    st.session_state.setdefault("tutor_font_px", 24)
+    st.session_state.setdefault("tutor_max_words_line", 14)
+    st.session_state.setdefault("tutor_max_line_sec", 4.2)
     st.session_state.setdefault("last_gemini_usage", {
         "model": GEMINI_MODEL_ID,
         "input_tokens": 0,
@@ -2342,7 +1859,6 @@ def main() -> None:
         "文字サイズ",
         min_value=14,
         max_value=40,
-        value=24,
         step=1,
         key="tutor_font_px",
     )
@@ -2350,7 +1866,6 @@ def main() -> None:
         "1行の最大語数（ポーズ・句読点で自動改行）",
         min_value=6,
         max_value=20,
-        value=14,
         step=1,
         key="tutor_max_words_line",
     )
@@ -2358,7 +1873,6 @@ def main() -> None:
         "1行の最大秒数",
         min_value=1.0,
         max_value=8.0,
-        value=4.2,
         step=0.2,
         key="tutor_max_line_sec",
     )
@@ -2395,7 +1909,7 @@ def main() -> None:
             standalone_page=False,
         )
         n_lines = max(1, len(regrouped_lines))
-        est_h = int(max(680, 260 * n_lines + 230))
+        est_h = min(int(max(680, 260 * n_lines + 240)), 780)
         st.iframe(preview_html, height=est_h)
 
         snap_bytes = build_snapshot_json_bytes(
