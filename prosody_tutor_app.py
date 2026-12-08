@@ -12,7 +12,6 @@ import wave
 
 from google import genai
 from google.genai import types
-import matplotlib.pyplot as plt
 import numpy as np
 import requests
 import streamlit as st
@@ -68,7 +67,7 @@ VOICE_CATALOG: dict[str, dict[str, str]] = {
 
 SPEED_OPTIONS = [round(0.5 + 0.1 * i, 1) for i in range(8)]  # 0.5 .. 1.2
 MAX_WINDOW_SEC = 30.0
-FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2, 1.5, 2.0]
+FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6] + [round(0.7 + 0.1 * i, 1) for i in range(14)]  # 0.6x x3, 0.7x..2.0x (0.1x step)
 
 
 def transcribe_wav_with_whisper(wav_bytes: bytes, model_size: str = "base") -> str:
@@ -255,33 +254,64 @@ def get_wav_duration(wav_bytes: bytes) -> float:
         return wf.getnframes() / max(wf.getframerate(), 1)
 
 
-def render_simple_soundwave(wav_bytes: bytes, height_px: int = 64) -> None:
+def render_overview_soundwave_svg(
+    wav_bytes: bytes,
+    win_start: float,
+    win_end: float,
+    height_px: int = 68,
+) -> None:
+    """
+    Renders the full-audio overview waveform as crisp SVG with a light-blue
+    selection band and vertical cursor bars synced to (win_start, win_end).
+    """
     waveform, sr = wav_bytes_to_tensor(wav_bytes)
     mono = waveform.mean(dim=0).numpy()
-    dur = len(mono) / max(sr, 1)
+    dur = max(len(mono) / max(sr, 1), 1e-3)
     peak = max(float(np.max(np.abs(mono))), 1e-8)
     norm_w = mono / peak
 
-    n_bins = min(len(norm_w), 2000)
-    if n_bins > 0:
-        indices = np.linspace(0, len(norm_w) - 1, n_bins, dtype=int)
-        t_axis = indices / max(sr, 1)
-        y_axis = norm_w[indices]
-    else:
-        t_axis = np.array([0.0])
-        y_axis = np.array([0.0])
+    vb_w = 1200
+    vb_h = max(44, int(height_px))
+    mid_y = vb_h * 0.5
+    amp_y = vb_h * 0.44
 
-    fig, ax = plt.subplots(figsize=(12.0, height_px / 72.0), dpi=120)
-    fig.patch.set_facecolor("#FFFFFF")
-    ax.set_facecolor("#FFFFFF")
-    ax.axhline(0.0, color="#E9ECEF", lw=0.8)
-    ax.plot(t_axis, y_axis, color="#1E8494", lw=0.8, alpha=0.85)
-    ax.set_xlim(0.0, max(dur, 0.1))
-    ax.set_ylim(-1.05, 1.05)
-    ax.axis("off")
-    fig.subplots_adjust(left=0.01, right=0.99, top=0.95, bottom=0.05)
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
+    n_bins = min(len(norm_w), 2400)
+    if n_bins > 1:
+        indices = np.linspace(0, len(norm_w) - 1, n_bins, dtype=int)
+        xs = (indices / max(len(norm_w) - 1, 1)) * vb_w
+        ys = mid_y - norm_w[indices] * amp_y
+        d_wave = " ".join(
+            f"{'M' if k == 0 else 'L'}{xs[k]:.1f},{ys[k]:.1f}"
+            for k in range(len(xs))
+        )
+    else:
+        d_wave = f"M0,{mid_y:.1f} L{vb_w},{mid_y:.1f}"
+
+    x0 = float(np.clip(win_start / dur, 0.0, 1.0)) * vb_w
+    x1 = float(np.clip(win_end / dur, 0.0, 1.0)) * vb_w
+    sel_w = max(2.0, x1 - x0)
+
+    svg_html = f"""
+    <div style="width:100%;background:#FFFFFF;border:1px solid #DEE2E6;border-radius:8px;padding:4px 8px;box-sizing:border-box;margin:4px 0 6px 0;">
+      <svg viewBox="0 0 {vb_w} {vb_h}" preserveAspectRatio="none" style="width:100%;height:{vb_h}px;display:block;">
+        <!-- Dimmed regions outside selected window -->
+        <rect x="0" y="0" width="{x0:.1f}" height="{vb_h}" fill="#F8F9FA" fill-opacity="0.72"/>
+        <rect x="{x1:.1f}" y="0" width="{max(0.0, vb_w - x1):.1f}" height="{vb_h}" fill="#F8F9FA" fill-opacity="0.72"/>
+        <!-- Light-blue selected window highlight -->
+        <rect x="{x0:.1f}" y="0" width="{sel_w:.1f}" height="{vb_h}" fill="#38BDF8" fill-opacity="0.16"/>
+        <!-- Zero baseline -->
+        <line x1="0" y1="{mid_y:.1f}" x2="{vb_w}" y2="{mid_y:.1f}" stroke="#E9ECEF" stroke-width="1"/>
+        <!-- Crisp vector waveform -->
+        <path d="{d_wave}" fill="none" stroke="#1E8494" stroke-width="0.95" stroke-opacity="0.9"/>
+        <!-- Light-blue vertical boundary bars synced to range slider -->
+        <line x1="{x0:.1f}" y1="0" x2="{x0:.1f}" y2="{vb_h}" stroke="#00B4D8" stroke-width="2.6"/>
+        <line x1="{x1:.1f}" y1="0" x2="{x1:.1f}" y2="{vb_h}" stroke="#00B4D8" stroke-width="2.6"/>
+        <circle cx="{x0:.1f}" cy="6" r="3.5" fill="#00B4D8"/>
+        <circle cx="{x1:.1f}" cy="6" r="3.5" fill="#00B4D8"/>
+      </svg>
+    </div>
+    """
+    st.markdown(svg_html, unsafe_allow_html=True)
 
 
 def refine_word_boundaries_by_energy(
@@ -377,7 +407,7 @@ def build_svg_prosody_html(
     key_ipa: list[dict] | None = None,
     x_scale: float = 1.0,
     pitch_y_scale: float = 1.0,
-    wave_y_scale: float = 1.0,
+    wave_y_scale: float = 1.5,
     font_px: int = 26,
     show_pitch: bool = True,
     show_wave: bool = True,
@@ -456,7 +486,7 @@ def build_svg_prosody_html(
         box_bot = (y_text_bot_row + 8.0) if show_text else (y_floor + 8.0)
         focus_intervals: list[tuple[float, float]] = []
 
-        # 1. Background: Word boundary boxes drawn FIRST so reference lines stay visible on top
+        # 1. Background: Word boundary boxes drawn FIRST
         for w_i, w_item in enumerate(line_words):
             wx0 = t_to_x(float(w_item["start"]))
             wx1 = t_to_x(float(w_item["end"]))
@@ -498,7 +528,7 @@ def build_svg_prosody_html(
                 f'</g>'
             )
 
-        # 3. Foreground: Word labels (collision-staggered) + Soundwave + Pitch curve
+        # 3. Foreground: Word labels + Soundwave + Pitch curve
         tier_right_x = [-1e9, -1e9]
         for w_item in line_words:
             wx0 = t_to_x(float(w_item["start"]))
@@ -545,7 +575,6 @@ def build_svg_prosody_html(
             })
 
         if has_scope_lane:
-            # Dual soundwave paths: pitch-modulated (when Pitch ON) & pure flat-baseline (when Pitch OFF)
             w_mask = (s_times >= t_start) & (s_times <= t_end)
             if np.sum(w_mask) > 10:
                 wt = s_times[w_mask]
@@ -644,13 +673,14 @@ def build_svg_prosody_html(
     chk_pitch = "checked" if show_pitch else ""
     chk_wave = "checked" if show_wave else ""
     chk_text = "checked" if show_text else ""
+    seq_label = f"{seq[0]:.1f}x×3 → {seq[3]:.1f}x..{seq[-1]:.1f}x ({len(seq)} steps)"
 
     body_html = f"""
     <div class="pt-card">
       <div class="pt-controls">
         <audio id="pt_audio" controls src="data:audio/wav;base64,{b64_wav}"></audio>
         <button id="pt_ninja_btn" type="button" class="ninja-btn">🥷 Play Ninja</button>
-        <span id="pt_ninja_status" class="ninja-status">Ready ({", ".join(f"{r:.1f}x" for r in seq)})</span>
+        <span id="pt_ninja_status" class="ninja-status">Ready ({seq_label})</span>
       </div>
       <div class="pt-toggles">
         <label><input type="checkbox" id="chk_pitch" {chk_pitch}> Pitch</label>
@@ -1050,13 +1080,21 @@ def main() -> None:
     st.markdown("**音声全体バー & 練習区間（start 〜 end / 最長30秒）**")
     st.audio(raw_wav, format="audio/wav")
 
-    render_simple_soundwave(raw_wav, height_px=64)
+    # Initialize or clamp window slider values before rendering the synced overview SVG
+    st.session_state.setdefault("tutor_window", (0.0, float(round(min(full_dur, MAX_WINDOW_SEC), 2))))
+    cur_s, cur_e = st.session_state["tutor_window"]
+    cur_s = max(0.0, min(float(cur_s), float(round(full_dur, 2))))
+    cur_e = max(cur_s, min(float(cur_e), float(round(full_dur, 2))))
+    if (cur_e - cur_s) > MAX_WINDOW_SEC:
+        cur_e = round(cur_s + MAX_WINDOW_SEC, 2)
+    st.session_state["tutor_window"] = (cur_s, cur_e)
+
+    render_overview_soundwave_svg(raw_wav, win_start=cur_s, win_end=cur_e, height_px=68)
 
     win_start, win_end = st.slider(
         "区間 (秒)",
         min_value=0.0,
         max_value=float(round(full_dur, 2)),
-        value=(0.0, float(round(min(full_dur, MAX_WINDOW_SEC), 2))),
         step=0.05,
         key="tutor_window",
     )
@@ -1108,8 +1146,8 @@ def main() -> None:
     wave_y_scale = r2_c3.slider(
         "音波縦スケール",
         min_value=0.2,
-        max_value=2.5,
-        value=1.0,
+        max_value=3.0,
+        value=1.5,
         step=0.1,
         key="tutor_wave_y_scale",
     )
