@@ -611,6 +611,131 @@ def regroup_lines_smart(
         grouped.append(current_line)
     return grouped
 
+_ONES = {
+    0: "zero", 1: "one", 2: "two", 3: "three", 4: "four",
+    5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine",
+    10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen",
+    15: "fifteen", 16: "sixteen", 17: "seventeen", 18: "eighteen", 19: "nineteen",
+}
+_TENS = {
+    20: "twenty", 30: "thirty", 40: "forty", 50: "fifty",
+    60: "sixty", 70: "seventy", 80: "eighty", 90: "ninety",
+}
+_SCALES = [
+    (1_000_000_000, "billion"),
+    (1_000_000, "million"),
+    (1_000, "thousand"),
+]
+
+def _int_to_english_words(n: int) -> str:
+    if n < 0:
+        return f"minus {_int_to_english_words(-n)}"
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        tens_val = (n // 10) * 10
+        rem = n % 10
+        return f"{_TENS[tens_val]}-{_ONES[rem]}" if rem else _TENS[tens_val]
+    if n < 1000:
+        hundreds_val = n // 100
+        rem = n % 100
+        base = f"{_ONES[hundreds_val]} hundred"
+        return f"{base} {_int_to_english_words(rem)}" if rem else base
+
+    for scale_val, scale_name in _SCALES:
+        if n >= scale_val:
+            major = n // scale_val
+            rem = n % scale_val
+            head = f"{_int_to_english_words(major)} {scale_name}"
+            return f"{head} {_int_to_english_words(rem)}" if rem else head
+
+    return str(n)
+
+
+def _expand_token_for_alignment(token_str: str) -> str:
+    m = re.fullmatch(r"([^\w]*)([\d,]+(?:\.\d+)?)([^\w]*)", token_str.strip())
+    if not m:
+        return token_str
+    prefix, num_raw, suffix = m.groups()
+    clean_num = num_raw.replace(",", "")
+    if "." in clean_num:
+        int_part, frac_part = clean_num.split(".", 1)
+        spoken_int = _int_to_english_words(int(int_part)) if int_part else "zero"
+        spoken_frac = " ".join(_ONES[int(ch)] for ch in frac_part if ch.isdigit())
+        spoken = f"{spoken_int} point {spoken_frac}" if spoken_frac else spoken_int
+    else:
+        spoken = _int_to_english_words(int(clean_num))
+    return f"{prefix}{spoken}{suffix}"
+
+def _number_to_english_words(n: int) -> str:
+    if n < 0:
+        return f"minus {_number_to_english_words(-n)}"
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        tens_val = (n // 10) * 10
+        rem = n % 10
+        return f"{_TENS[tens_val]}-{_ONES[rem]}" if rem else _TENS[tens_val]
+    if n < 1000:
+        hundreds_val = n // 100
+        rem = n % 100
+        base = f"{_ONES[hundreds_val]} hundred"
+        return f"{base} {_number_to_english_words(rem)}" if rem else base
+    return str(n)
+
+
+def _expand_token_for_alignment(token_str: str) -> str:
+    m = re.fullmatch(r"([^\w]*)(\d+)([^\w]*)", token_str.strip())
+    if not m:
+        return token_str
+    prefix, digits, suffix = m.groups()
+    spoken = _number_to_english_words(int(digits))
+    return f"{prefix}{spoken}{suffix}"
+
+
+def prepare_alignment_plan_and_surface_map(plan: dict) -> tuple[dict, list[str]]:
+    """
+    Creates an alignment-safe copy of `plan` where numbers like '88' are expanded
+    to spoken words ('eighty-eight'), while returning the original surface tokens
+    in order so '88' stays displayed in the prosody curve.
+    """
+    import copy
+
+    align_plan = copy.deepcopy(plan)
+    surface_words: list[str] = []
+
+    for line in align_plan.get("lines", []):
+        for w_item in line.get("words", []):
+            orig_word = str(w_item.get("word", ""))
+            surface_words.append(orig_word)
+            expanded = _expand_token_for_alignment(orig_word)
+            if expanded != orig_word:
+                w_item["word"] = expanded
+                syls = w_item.get("syllables") or []
+                if syls:
+                    parts = expanded.split("-") if "-" in expanded else [expanded]
+                    w_item["syllables"] = [
+                        {
+                            "text": p + (re.search(r"[^\w]+$", orig_word).group(0) if i == len(parts) - 1 and re.search(r"[^\w]+$", orig_word) else ""),
+                            "stress": int(syls[min(i, len(syls) - 1)].get("stress", 1)),
+                        }
+                        for i, p in enumerate(parts)
+                    ]
+
+    return align_plan, surface_words
+
+
+def restore_surface_words_on_aligned_lines(
+    aligned_lines: list[list[dict]],
+    surface_words: list[str],
+) -> list[list[dict]]:
+    flat_idx = 0
+    for line in aligned_lines:
+        for w_item in line:
+            if flat_idx < len(surface_words):
+                w_item["word"] = surface_words[flat_idx]
+            flat_idx += 1
+    return aligned_lines
 
 def _resolve_word_ipa(word_item: dict, key_ipa_map: dict[str, str]) -> str:
     direct = str(word_item.get("ipa") or "").strip()
@@ -1882,7 +2007,9 @@ def main() -> None:
         analysis_key = f"{st.session_state['tutor_active_key']}|{win_start:.2f}|{win_end:.2f}"
         cached_analysis = st.session_state["tutor_analysis_cache"].get(analysis_key)
         if cached_analysis is None:
-            aligned_lines = align_syllables_mms_fa(window_wav, plan)
+            align_plan, surface_words = prepare_alignment_plan_and_surface_map(plan)
+            aligned_lines = align_syllables_mms_fa(window_wav, align_plan)
+            aligned_lines = restore_surface_words_on_aligned_lines(aligned_lines, surface_words)
             gated_prosody = extract_radical_prosody_gated_bytes(window_wav)
             cached_analysis = {
                 "aligned_lines": aligned_lines,
