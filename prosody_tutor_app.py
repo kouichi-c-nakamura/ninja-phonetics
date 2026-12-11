@@ -1015,6 +1015,8 @@ def build_svg_prosody_html(
                 "idx": l_idx,
                 "t0": float(t_start),
                 "t1": float(t_end),
+                "box_top": round(float(box_top), 2),
+                "box_bot": round(float(box_bot), 2),
                 "y_floor": round(float(y_floor), 2),
                 "y_span": round(float(y_span), 2),
                 "base_wave_amp": round(float(base_wave_amp), 2),
@@ -1261,6 +1263,24 @@ def build_svg_prosody_html(
       let userTextPref = true;
       let autoFitLocked = true;
       let stepsMenuOpen = false;
+
+      let lastAutoScrolledLine = -1;
+
+      function scrollStageToLine(ln) {{
+        if (!stage || !svg || !ln) return;
+        const vbRect = svg.viewBox.baseVal;
+        const vbHeight = (vbRect && vbRect.height) ? vbRect.height : 1;
+        const renderedH = svg.getBoundingClientRect().height || 0;
+        if (renderedH <= 0) return;
+
+        const scaleY = renderedH / vbHeight;
+        const lineCenterPx = ((ln.box_top + ln.box_bot) * 0.5) * scaleY;
+        const targetTop = Math.max(0, lineCenterPx - stage.clientHeight * 0.42);
+        stage.scrollTo({{
+          top: targetTop,
+          behavior: "smooth",
+        }});
+      }}
 
       function applyXScale(val) {{
         const clamped = Math.max(0.2, Math.min(3.0, val));
@@ -1593,11 +1613,13 @@ def build_svg_prosody_html(
         const pOn = chkPitch.checked;
         const py = parseFloat(pyScaleEl.value || "1.0") || 1.0;
 
+        let currentLineObj = null;
         LINES.forEach(ln => {{
           const lineEl = document.getElementById("ph_line_" + ln.idx);
           const dotEl = document.getElementById("ph_dot_" + ln.idx);
           if (!lineEl || !dotEl) return;
           if (t >= ln.t0 && t <= ln.t1) {{
+            currentLineObj = ln;
             const pt = interpXY(ln, t);
             if (pt) {{
               const scaledY = ln.y_floor - (ln.y_floor - pt.y) * py;
@@ -1613,6 +1635,14 @@ def build_svg_prosody_html(
             dotEl.setAttribute("visibility", "hidden");
           }}
         }});
+
+        if (!audio.paused && currentLineObj && currentLineObj.idx !== lastAutoScrolledLine) {{
+          lastAutoScrolledLine = currentLineObj.idx;
+          scrollStageToLine(currentLineObj);
+        }}
+        if (audio.paused || audio.ended) {{
+          lastAutoScrolledLine = -1;
+        }}
 
         svg.querySelectorAll(".word-label").forEach(el => {{
           const w0 = parseFloat(el.getAttribute("data-t0") || "0");

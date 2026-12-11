@@ -89,4 +89,4 @@ temp.ipynb
 
 .streamlit/secrets.toml
 .api_usage_log.json
-saved_snapshots/prosody_snapshot_excuse_me_do_you_have_a_qui_cfb4b61e3ce60d24.json
+saved_snapshots/*.json
