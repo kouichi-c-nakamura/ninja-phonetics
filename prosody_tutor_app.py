@@ -291,12 +291,15 @@ def transcribe_wav_with_whisper(wav_bytes: bytes, model_size: str = "base") -> s
             text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
             if text:
                 return text
-        except ImportError:
-            pass
+        except Exception as err:
+            raise RuntimeError(
+                f"faster-whisper でエラーが発生しました（{err}）。"
+                "`pip install openai-whisper` を入れるか、「2-1. テキスト入力」を使ってください。"
+            ) from err
 
         raise RuntimeError(
             "Whisper パッケージが見つかりません（`pip install openai-whisper` または `pip install faster-whisper`）。"
-            "「テキスト入力」モードで英文を入力してください。"
+            "「2-1. テキスト入力」モードで英文を入力してください。"
         )
     finally:
         Path(tmp_path).unlink(missing_ok=True)
