@@ -273,17 +273,6 @@ def transcribe_wav_with_whisper(wav_bytes: bytes, model_size: str = "base") -> s
 
     try:
         try:
-            from faster_whisper import WhisperModel  # type: ignore
-
-            model = WhisperModel(model_size, device="cpu", compute_type="int8")
-            segments, _ = model.transcribe(tmp_path, beam_size=5)
-            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
-            if text:
-                return text
-        except ImportError:
-            pass
-
-        try:
             import whisper  # type: ignore
 
             model = whisper.load_model(model_size)
@@ -294,8 +283,19 @@ def transcribe_wav_with_whisper(wav_bytes: bytes, model_size: str = "base") -> s
         except ImportError:
             pass
 
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            segments, _ = model.transcribe(tmp_path, beam_size=5)
+            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            if text:
+                return text
+        except ImportError:
+            pass
+
         raise RuntimeError(
-            "Whisper パッケージが見つかりません（`pip install faster-whisper` または `pip install openai-whisper`）。"
+            "Whisper パッケージが見つかりません（`pip install openai-whisper` または `pip install faster-whisper`）。"
             "「テキスト入力」モードで英文を入力してください。"
         )
     finally:
@@ -1807,7 +1807,7 @@ def main() -> None:
                 "例文を入力（1〜2文・短め推奨）",
                 value="I didn't order the spicy one. I asked for the mild version.",
                 height=90,
-                max_chars=320,
+                max_chars=3000,
                 key="tutor_text_origin",
             )
         with col_voice:

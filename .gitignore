@@ -90,3 +90,4 @@ temp.ipynb
 .streamlit/secrets.toml
 .api_usage_log.json
 saved_snapshots/*.json
+scripts/run_ogawa_sample.py
