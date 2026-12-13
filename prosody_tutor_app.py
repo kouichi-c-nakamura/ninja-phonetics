@@ -315,14 +315,24 @@ def analyze_prosody_and_ipa(
     if not api_key:
         raise ValueError("GEMINI_API_KEY が見つかりません（.env / 環境変数 / 入力欄を確認してください）。")
 
+    has_explicit_newlines = "\n" in text.strip()
+    line_split_rule = (
+        "1. Preserve the user's explicit line breaks (newlines) in the input text as separate entries in `lines`."
+        if has_explicit_newlines
+        else "1. Split into 1 to 3 natural breath-group lines."
+    )
+
     client = genai.Client(api_key=api_key)
     prompt = f"""
-    Analyze the following short English passage (1-2 sentences) for prosody coaching, word-level IPA, and key vocabulary IPA.
+    Analyze the following English passage for prosody coaching, word-level IPA, and key vocabulary IPA.
     Target accent for IPA: {accent_label}
     Context hint: {user_context or "Natural conversational delivery"}
-    Text: "{text}"
+    Text:
+\"\"\"
+{text}
+\"\"\"
 
-    1. Split into 1 to 3 natural breath-group lines.
+    {line_split_rule}
     2. For every word on each line, split orthographic letters into syllables that join back to the exact word (keeping punctuation on the final syllable).
     3. Assign syllable stress: 2 = nuclear focus, 1 = lexical stress of content word, 0 = unstressed/reduced.
     4. Provide a 1-sentence situational intent_note.
@@ -562,32 +572,31 @@ def refine_word_boundaries_by_energy(
     return refined_lines
 
 
-def regroup_lines_smart(
-    aligned_lines: list[list[dict]],
+def _regroup_single_block(
+    words_block: list[dict],
     max_words_per_line: int = 14,
     max_line_sec: float = 4.2,
     pause_gap_sec: float = 0.28,
 ) -> list[list[dict]]:
-    flat_words = [w for line in aligned_lines for w in line if w]
-    if not flat_words:
-        return aligned_lines
+    if not words_block:
+        return []
 
     max_w = max(3, int(max_words_per_line))
     max_s = max(0.8, float(max_line_sec))
 
     grouped: list[list[dict]] = []
     current_line: list[dict] = []
-    line_start = float(flat_words[0]["start"])
+    line_start = float(words_block[0]["start"])
 
-    for idx, w in enumerate(flat_words):
+    for idx, w in enumerate(words_block):
         w_text = str(w.get("word", "")).strip()
         w_end = float(w["end"])
         current_line.append(w)
 
-        if idx + 1 >= len(flat_words):
+        if idx + 1 >= len(words_block):
             break
 
-        next_start = float(flat_words[idx + 1]["start"])
+        next_start = float(words_block[idx + 1]["start"])
         gap_after = max(0.0, next_start - w_end)
 
         ends_sentence = w_text.endswith((".", "?", "!"))
@@ -614,6 +623,72 @@ def regroup_lines_smart(
         grouped.append(current_line)
     return grouped
 
+
+def _split_words_by_explicit_newlines(
+    flat_words: list[dict],
+    source_text: str,
+) -> list[list[dict]]:
+    """Split flattened aligned words into line groups following explicit '\\n' in source_text."""
+    raw_lines = [ln.strip() for ln in source_text.splitlines() if ln.strip()]
+    if len(raw_lines) <= 1:
+        return [flat_words] if flat_words else []
+
+    groups: list[list[dict]] = []
+    cursor = 0
+    total_w = len(flat_words)
+
+    for ln in raw_lines:
+        # Count whitespace-separated tokens that contain alignable characters
+        tokens = [tok for tok in ln.split() if re.search(r"[A-Za-z0-9']", tok)]
+        n_tok = len(tokens)
+        if n_tok == 0:
+            continue
+        chunk = flat_words[cursor : cursor + n_tok]
+        cursor += n_tok
+        if chunk:
+            groups.append(chunk)
+        if cursor >= total_w:
+            break
+
+    if cursor < total_w:
+        groups.append(flat_words[cursor:])
+
+    return groups
+
+
+def regroup_lines_smart(
+    aligned_lines: list[list[dict]],
+    max_words_per_line: int = 14,
+    max_line_sec: float = 4.2,
+    pause_gap_sec: float = 0.28,
+    source_text: str | None = None,
+) -> list[list[dict]]:
+    flat_words = [w for line in aligned_lines for w in line if w]
+    if not flat_words:
+        return aligned_lines
+
+    if source_text and "\n" in source_text.strip():
+        explicit_blocks = _split_words_by_explicit_newlines(flat_words, source_text)
+        result: list[list[dict]] = []
+        for block in explicit_blocks:
+            result.extend(
+                _regroup_single_block(
+                    block,
+                    max_words_per_line=max_words_per_line,
+                    max_line_sec=max_line_sec,
+                    pause_gap_sec=pause_gap_sec,
+                )
+            )
+        return result
+
+    return _regroup_single_block(
+        flat_words,
+        max_words_per_line=max_words_per_line,
+        max_line_sec=max_line_sec,
+        pause_gap_sec=pause_gap_sec,
+    )
+
+
 _ONES = {
     0: "zero", 1: "one", 2: "two", 3: "three", 4: "four",
     5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine",
@@ -629,6 +704,7 @@ _SCALES = [
     (1_000_000, "million"),
     (1_000, "thousand"),
 ]
+
 
 def _int_to_english_words(n: int) -> str:
     if n < 0:
@@ -668,31 +744,6 @@ def _expand_token_for_alignment(token_str: str) -> str:
         spoken = f"{spoken_int} point {spoken_frac}" if spoken_frac else spoken_int
     else:
         spoken = _int_to_english_words(int(clean_num))
-    return f"{prefix}{spoken}{suffix}"
-
-def _number_to_english_words(n: int) -> str:
-    if n < 0:
-        return f"minus {_number_to_english_words(-n)}"
-    if n < 20:
-        return _ONES[n]
-    if n < 100:
-        tens_val = (n // 10) * 10
-        rem = n % 10
-        return f"{_TENS[tens_val]}-{_ONES[rem]}" if rem else _TENS[tens_val]
-    if n < 1000:
-        hundreds_val = n // 100
-        rem = n % 100
-        base = f"{_ONES[hundreds_val]} hundred"
-        return f"{base} {_number_to_english_words(rem)}" if rem else base
-    return str(n)
-
-
-def _expand_token_for_alignment(token_str: str) -> str:
-    m = re.fullmatch(r"([^\w]*)(\d+)([^\w]*)", token_str.strip())
-    if not m:
-        return token_str
-    prefix, digits, suffix = m.groups()
-    spoken = _number_to_english_words(int(digits))
     return f"{prefix}{spoken}{suffix}"
 
 
@@ -739,6 +790,7 @@ def restore_surface_words_on_aligned_lines(
                 w_item["word"] = surface_words[flat_idx]
             flat_idx += 1
     return aligned_lines
+
 
 def _resolve_word_ipa(word_item: dict, key_ipa_map: dict[str, str]) -> str:
     direct = str(word_item.get("ipa") or "").strip()
@@ -1807,8 +1859,8 @@ def main() -> None:
         col_txt, col_voice = st.columns([2.4, 1.6])
         with col_txt:
             sample_text = st.text_area(
-                "例文を入力（1〜2文・短め推奨）",
-                value="I didn't order the spicy one. I asked for the mild version.",
+                "例文を入力（改行 \\n で強制改行可能）",
+                value="I didn't order the spicy one.\nI asked for the mild version.",
                 height=90,
                 max_chars=3000,
                 key="tutor_text_origin",
@@ -1904,19 +1956,19 @@ def main() -> None:
                             st.error(f"Whisper 文字起こしエラー: {err}")
 
                 sample_text = st.text_area(
-                    "文字起こし結果（必要なら修正可）",
+                    "文字起こし結果（改行 \\n で強制改行可能）",
                     value=st.session_state["whisper_draft_text"],
                     height=85,
-                    max_chars=320,
+                    max_chars=3000,
                     key="tutor_text_whisper",
                 )
                 st.session_state["whisper_draft_text"] = sample_text
             else:
                 sample_text = st.text_area(
-                    "テキスト入力（音声に対応する英文）",
-                    value=st.session_state["whisper_draft_text"] or "I didn't order the spicy one. I asked for the mild version.",
+                    "テキスト入力（改行 \\n で強制改行可能）",
+                    value=st.session_state["whisper_draft_text"] or "I didn't order the spicy one.\nI asked for the mild version.",
                     height=115,
-                    max_chars=320,
+                    max_chars=3000,
                     key="tutor_text_manual",
                 )
 
@@ -2054,6 +2106,7 @@ def main() -> None:
             cached_analysis["aligned_lines"],
             max_words_per_line=max_words_line,
             max_line_sec=max_line_sec,
+            source_text=active.get("text", ""),
         )
 
         hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s)"
