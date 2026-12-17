@@ -724,3 +724,54 @@ def extract_radical_prosody_gated(
 ) -> dict:
     with open(wav_path, "rb") as f:
         return extract_radical_prosody_gated_bytes(f.read(), f0_min=f0_min, f0_max=f0_max)
+
+
+def extract_sonogram_slice_png_b64(
+    sample_times: np.ndarray,
+    norm_samples: np.ndarray,
+    t_start: float,
+    t_end: float,
+    max_freq_hz: float = 5000.0,
+    nfft: int = 512,
+    noverlap: int = 384,
+) -> str:
+    """
+    Generate a grayscale spectrogram (sonogram) PNG encoded as base64
+    for the time window [t_start, t_end].
+    Designed to sit behind SVG pitch curves with preserveAspectRatio="none".
+    """
+    if sample_times.size < 32 or norm_samples.size < 32:
+        return ""
+
+    mask = (sample_times >= t_start) & (sample_times <= t_end)
+    seg = norm_samples[mask]
+    if seg.size < nfft:
+        return ""
+
+    dt = float(np.median(np.diff(sample_times)))
+    if dt <= 0:
+        return ""
+    fs = 1.0 / dt
+
+    fig = plt.figure(figsize=(6.0, 1.5), dpi=100)
+    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
+    ax.axis("off")
+
+    try:
+        ax.specgram(
+            seg,
+            NFFT=nfft,
+            Fs=fs,
+            noverlap=min(noverlap, nfft - 1),
+            cmap="gray_r",
+            vmin=-85.0,
+            vmax=-20.0,
+        )
+        ax.set_ylim(0.0, min(max_freq_hz, fs * 0.5))
+        ax.set_xlim(0.0, max(t_end - t_start, 0.01))
+
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=100, pad_inches=0.0, transparent=False)
+        return base64.b64encode(buf.getvalue()).decode("ascii") if "base64" in globals() else __import__("base64").b64encode(buf.getvalue()).decode("ascii")
+    finally:
+        plt.close(fig)

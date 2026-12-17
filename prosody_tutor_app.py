@@ -22,6 +22,7 @@ import torchaudio
 from prosody_curve import (
     align_syllables_mms_fa,
     extract_radical_prosody_gated_bytes,
+    extract_sonogram_slice_png_b64,
     pcm16_to_wav_bytes,
     resolve_api_key,
     tensor_to_wav_bytes,
@@ -930,6 +931,21 @@ def build_svg_prosody_html(
         y_top = y_floor - y_span
         y_mid = y_floor - y_span * norm_mid
         y_flat_zero = y_floor - y_span * 0.5
+
+        sono_b64 = extract_sonogram_slice_png_b64(
+            sample_times=s_times,
+            norm_samples=s_amps,
+            t_start=t_start,
+            t_end=t_end,
+            max_freq_hz=5000.0,
+        )
+        if sono_b64:
+            svg_parts.append(
+                f'<image class="sonogram-layer" href="data:image/png;base64,{sono_b64}" '
+                f'x="{x0:.1f}" y="{y_top:.1f}" width="{max(4.0, x1 - x0):.1f}" height="{y_span:.1f}" '
+                f'preserveAspectRatio="none" opacity="0.68" style="display:none;pointer-events:none;"/>'
+            )
+
         svg_parts.append(
             f'<g id="pitch_scale_grp_{l_idx}" data-yfloor="{y_floor:.2f}">'
             f'<g class="pitch-ref-layer">'
@@ -1238,6 +1254,7 @@ def build_svg_prosody_html(
         <div class="pt-bar-sub">
           <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
           <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
+          <label class="pill-toggle" id="lbl_sono"><input type="checkbox" id="chk_sono"> Sonogram</label>
           <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
           <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
           <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
@@ -1291,6 +1308,7 @@ def build_svg_prosody_html(
 
       const chkPitch = document.getElementById("chk_pitch");
       const chkWave = document.getElementById("chk_wave");
+      const chkSono = document.getElementById("chk_sono");
       const chkText = document.getElementById("chk_text");
       const chkIpa = document.getElementById("chk_ipa");
       const chkWords = document.getElementById("chk_words");
@@ -1411,6 +1429,7 @@ def build_svg_prosody_html(
         const pairs = [
           [chkPitch, document.getElementById("lbl_pitch")],
           [chkWave, document.getElementById("lbl_wave")],
+          [chkSono, document.getElementById("lbl_sono")],
           [chkText, document.getElementById("lbl_text")],
           [chkIpa, document.getElementById("lbl_ipa")],
           [chkWords, document.getElementById("lbl_words")],
@@ -1426,10 +1445,14 @@ def build_svg_prosody_html(
         syncTogglePills();
         const pOn = chkPitch.checked;
         const wOn = chkWave.checked;
+        const sOn = chkSono ? chkSono.checked : false;
         const tOn = chkText.checked;
         const iOn = chkIpa.checked;
         const woOn = chkWords.checked;
 
+        svg.querySelectorAll(".sonogram-layer").forEach(el => {{
+          el.style.display = sOn ? "inline" : "none";
+        }});
         svg.querySelectorAll(".pitch-curve-layer, .pitch-ref-layer").forEach(el => {{
           el.style.display = pOn ? "inline" : "none";
         }});
@@ -1453,7 +1476,7 @@ def build_svg_prosody_html(
         }}
       }}
 
-      [chkPitch, chkWave, chkIpa, chkWords].forEach(el => {{
+      [chkPitch, chkWave, chkSono, chkIpa, chkWords].forEach(el => {{
         if (el) el.addEventListener("change", applyLayerVisibility);
       }});
       if (chkText) {{
