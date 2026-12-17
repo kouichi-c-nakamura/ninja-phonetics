@@ -852,7 +852,7 @@ def build_svg_prosody_html(
 
     base_plot_w = 1140.0
     left_m = 74.0
-    right_m = 28.0
+    right_m = 56.0
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
@@ -997,9 +997,9 @@ def build_svg_prosody_html(
             f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#CED4DA" stroke-width="1.0" stroke-dasharray="2,3"/>'
             f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#ADB5BD" stroke-width="1.1" stroke-dasharray="4,4"/>'
             f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CED4DA" stroke-width="1.1"/>'
-            f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
-            f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#495057" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
-            f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="9.5" fill="#1E8494" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="#1E8494" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9.5" fill="#1E8494" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
             f'</g>'
         )
 
@@ -1028,6 +1028,18 @@ def build_svg_prosody_html(
             f'<text x="{x0 - 6:.1f}" y="{y_flat_zero:.1f}" font-size="9.5" fill="#868E96" text-anchor="end" dominant-baseline="middle">0</text>'
             f'</g>'
         )
+
+        # Right-side gray Y-axis labels for Sonogram & Formants (0–5000 Hz linear)
+        sono_ref_parts = ['<g class="sono-ref-layer" style="display:none;">']
+        for freq_khz in range(0, 6):
+            fy_lbl = y_floor - (freq_khz / 5.0) * y_span
+            lbl_txt = f"{freq_khz}kHz" if freq_khz > 0 else "0"
+            sono_ref_parts.append(
+                f'<text x="{x1 + 6:.1f}" y="{fy_lbl:.1f}" font-size="8.5" fill="#868E96" '
+                f'text-anchor="start" dominant-baseline="middle">{lbl_txt}</text>'
+            )
+        sono_ref_parts.append("</g>")
+        svg_parts.append("".join(sono_ref_parts))
 
         w_mask = (s_times >= t_start) & (s_times <= t_end)
         wave_js_payload = None
@@ -1517,6 +1529,9 @@ def build_svg_prosody_html(
         }});
         svg.querySelectorAll(".formant-layer").forEach(el => {{
           el.style.display = fOn ? "inline" : "none";
+        }});
+        svg.querySelectorAll(".sono-ref-layer").forEach(el => {{
+          el.style.display = (sOn || fOn) ? "inline" : "none";
         }});
         if (legendBar) {{
           legendBar.classList.toggle("visible", fOn);
