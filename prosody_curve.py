@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import wave
+import base64
 from pathlib import Path
 
 from google import genai
