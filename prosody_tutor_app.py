@@ -960,18 +960,36 @@ def build_svg_prosody_html(
             if np.any(f_mask):
                 ft_s = ft_all[f_mask]
                 fx_s = left_m + (ft_s - t_start) * px_per_sec
-                f_circles = ['<g class="formant-layer" style="display:none;pointer-events:none;">']
-                for f_key, f_col in (("f1", "#EF4444"), ("f2", "#3B82F6"), ("f3", "#10B981")):
+                f_paths = ['<g class="formant-layer" style="display:none;">']
+                formant_meta = (
+                    ("f1", "#EF4444", "F1 (First Formant · vowel height)"),
+                    ("f2", "#3B82F6", "F2 (Second Formant · vowel backness)"),
+                    ("f3", "#10B981", "F3 (Third Formant · r-coloring)"),
+                )
+                for f_key, f_col, f_label in formant_meta:
                     f_vals = formants_data[f_key][f_mask]
-                    for fx, fv in zip(fx_s, f_vals):
+                    segs: list[str] = []
+                    prev_valid = False
+                    prev_t = 0.0
+                    for ft_cur, fx, fv in zip(ft_s, fx_s, f_vals):
                         if not np.isnan(fv):
                             fy = y_floor - (fv / f_max_hz) * y_span
                             if y_top <= fy <= y_floor:
-                                f_circles.append(
-                                    f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="1.8" fill="{f_col}" fill-opacity="0.88"/>'
-                                )
-                f_circles.append("</g>")
-                svg_parts.append("".join(f_circles))
+                                cmd = "L" if (prev_valid and (ft_cur - prev_t) <= 0.035) else "M"
+                                segs.append(f"{cmd}{fx:.1f},{fy:.1f}")
+                                prev_valid = True
+                                prev_t = float(ft_cur)
+                                continue
+                        prev_valid = False
+                    if segs:
+                        d_attr = " ".join(segs)
+                        f_paths.append(
+                            f'<path d="{d_attr}" fill="none" stroke="{f_col}" stroke-width="1.8" '
+                            f'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.9">'
+                            f'<title>{f_label}</title></path>'
+                        )
+                f_paths.append("</g>")
+                svg_parts.append("".join(f_paths))
 
         svg_parts.append(
             f'<g id="pitch_scale_grp_{l_idx}" data-yfloor="{y_floor:.2f}">'
@@ -1241,6 +1259,11 @@ def build_svg_prosody_html(
       .speed-slider { width: 85px; accent-color: #0284c7; cursor: pointer; }
       .speed-val { min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; color: #0369a1; }
 
+      .pt-legend-bar { display: none; flex-wrap: wrap; align-items: center; gap: 12px; padding: 5px 10px; margin-top: 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; font-size: 11.5px; color: #334155; }
+      .pt-legend-bar.visible { display: flex; }
+      .legend-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+      .legend-swatch { display: inline-block; width: 12px; height: 3px; border-radius: 2px; }
+
       .pt-svg-stage {
         width: 100%;
         max-height: 620px;
@@ -1314,6 +1337,14 @@ def build_svg_prosody_html(
             <span id="pt_speed_val" class="speed-val">1.0x</span>
           </label>
         </div>
+
+        <div id="pt_legend_bar" class="pt-legend-bar">
+          <span class="legend-item"><span class="legend-swatch" style="background:#1E8494;"></span>Pitch (F0)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#F26419;"></span>Nuclear Focus</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#EF4444;"></span>F1 (Height)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#3B82F6;"></span>F2 (Backness)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#10B981;"></span>F3 (R-color)</span>
+        </div>
       </div>
 
       <div id="pt_svg_stage" class="pt-svg-stage">{svg_markup}</div>
@@ -1353,6 +1384,7 @@ def build_svg_prosody_html(
       const speedEl = document.getElementById("pt_speed");
       const speedValEl = document.getElementById("pt_speed_val");
       const wordsWrap = document.getElementById("pt_words_wrap");
+      const legendBar = document.getElementById("pt_legend_bar");
 
       const LINES = {json.dumps(js_lines)};
       const WORDS = {json.dumps(js_words)};
@@ -1487,6 +1519,9 @@ def build_svg_prosody_html(
         svg.querySelectorAll(".formant-layer").forEach(el => {{
           el.style.display = fOn ? "inline" : "none";
         }});
+        if (legendBar) {{
+          legendBar.classList.toggle("visible", fOn);
+        }}
         svg.querySelectorAll(".pitch-curve-layer, .pitch-ref-layer").forEach(el => {{
           el.style.display = pOn ? "inline" : "none";
         }});
