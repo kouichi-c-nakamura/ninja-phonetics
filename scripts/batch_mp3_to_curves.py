@@ -207,6 +207,7 @@ def render_single_track_html(
         aligned_lines,
         max_words_per_line=max_words_per_line,
         max_line_sec=max_line_sec,
+        source_text=text,
     )
     gated_prosody = extract_radical_prosody_gated_bytes(wav_bytes)
 
