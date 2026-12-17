@@ -652,6 +652,29 @@ def extract_radical_prosody_gated_bytes(
     energy_gate = b_norm > 0.06
     voiced_mask = (~np.isnan(raw_f0)) & (raw_f0 > 0) & energy_gate
 
+    # Reject isolated octave-jump / sub-harmonic glitches (e.g., sudden drops to ~73Hz)
+    if np.sum(voiced_mask) >= 5:
+        raw_st = np.full_like(raw_f0, np.nan, dtype=float)
+        raw_st[voiced_mask] = 12.0 * np.log2(raw_f0[voiced_mask] / 100.0)
+        global_med_st = float(np.nanmedian(raw_st[voiced_mask]))
+        # Drop extreme sub-harmonic outliers more than 10 semitones below speaker median
+        # and also reject sudden single-frame jumps vs. local 5-frame neighborhood
+        outlier_mask = np.zeros_like(voiced_mask, dtype=bool)
+        v_indices = np.where(voiced_mask)[0]
+        for idx in v_indices:
+            if raw_st[idx] < global_med_st - 10.0 or raw_st[idx] > global_med_st + 14.0:
+                outlier_mask[idx] = True
+                continue
+            nb_lo = max(0, idx - 6)
+            nb_hi = min(len(raw_st), idx + 7)
+            nb_vals = raw_st[nb_lo:nb_hi]
+            nb_valid = nb_vals[~np.isnan(nb_vals)]
+            if nb_valid.size >= 3:
+                local_med = float(np.median(nb_valid))
+                if abs(raw_st[idx] - local_med) > 7.0:
+                    outlier_mask[idx] = True
+        voiced_mask = voiced_mask & (~outlier_mask)
+
     if np.sum(voiced_mask) >= 2:
         semitones = 12.0 * np.log2(raw_f0[voiced_mask] / 100.0)
         f_interp = interp1d(
@@ -664,8 +687,12 @@ def extract_radical_prosody_gated_bytes(
         interp_st = gaussian_filter1d(f_interp(times), sigma=2.2)
         st_mid = float(np.median(semitones))
         hz_mid = float(100.0 * (2.0 ** (st_mid / 12.0)))
-        st_lo = float(np.percentile(interp_st[voiced_mask], 1))
-        st_hi = float(np.percentile(interp_st[voiced_mask], 99))
+        st_lo_raw = float(np.percentile(interp_st[voiced_mask], 1))
+        st_hi_raw = float(np.percentile(interp_st[voiced_mask], 99))
+        # Add headroom padding so peaks (like "pudding") don't flat-clip at 304Hz
+        span_pad = max(1.0, (st_hi_raw - st_lo_raw) * 0.08)
+        st_lo = st_lo_raw - span_pad
+        st_hi = st_hi_raw + span_pad
     else:
         interp_st = np.zeros_like(times)
         st_mid, hz_mid = 0.0, 100.0
