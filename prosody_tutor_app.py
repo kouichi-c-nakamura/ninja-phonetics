@@ -21,6 +21,7 @@ import torchaudio
 
 from prosody_curve import (
     align_syllables_mms_fa,
+    extract_formants_bytes,
     extract_radical_prosody_gated_bytes,
     extract_sonogram_slice_png_b64,
     pcm16_to_wav_bytes,
@@ -855,12 +856,13 @@ def build_svg_prosody_html(
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    y_span = 110.0
+    # Taller default row span so Sonogram, Pitch, Wave, and Formants breathe well
+    y_span = 160.0
     base_wave_amp = 58.0
     ipa_sub_px = max(11.0, font_px * 0.56)
     stagger_dy = font_px * 1.1
     text_block_h = font_px * 1.35 + stagger_dy + ipa_sub_px * 2.2 + 18.0
-    row_h = y_span + text_block_h + 34.0
+    row_h = y_span + text_block_h + 38.0
     top_pad = 44.0 if (title_text or intent_note) else 14.0
     vb_h = int(round(top_pad + row_h * n_lines + 18.0))
 
@@ -875,6 +877,11 @@ def build_svg_prosody_html(
     svg_parts: list[str] = []
     js_lines: list[dict] = []
     js_words: list[dict] = []
+
+    try:
+        formants_data = extract_formants_bytes(wav_bytes, max_formant_hz=5000.0)
+    except Exception:
+        formants_data = None
 
     if title_text:
         svg_parts.append(
@@ -945,6 +952,26 @@ def build_svg_prosody_html(
                 f'x="{x0:.1f}" y="{y_top:.1f}" width="{max(4.0, x1 - x0):.1f}" height="{y_span:.1f}" '
                 f'preserveAspectRatio="none" opacity="0.68" style="display:none;pointer-events:none;"/>'
             )
+
+        if formants_data is not None:
+            ft_all = formants_data["times"]
+            f_max_hz = formants_data["max_freq_hz"]
+            f_mask = (ft_all >= t_start) & (ft_all <= t_end)
+            if np.any(f_mask):
+                ft_s = ft_all[f_mask]
+                fx_s = left_m + (ft_s - t_start) * px_per_sec
+                f_circles = ['<g class="formant-layer" style="display:none;pointer-events:none;">']
+                for f_key, f_col in (("f1", "#EF4444"), ("f2", "#3B82F6"), ("f3", "#10B981")):
+                    f_vals = formants_data[f_key][f_mask]
+                    for fx, fv in zip(fx_s, f_vals):
+                        if not np.isnan(fv):
+                            fy = y_floor - (fv / f_max_hz) * y_span
+                            if y_top <= fy <= y_floor:
+                                f_circles.append(
+                                    f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="1.8" fill="{f_col}" fill-opacity="0.88"/>'
+                                )
+                f_circles.append("</g>")
+                svg_parts.append("".join(f_circles))
 
         svg_parts.append(
             f'<g id="pitch_scale_grp_{l_idx}" data-yfloor="{y_floor:.2f}">'
@@ -1204,9 +1231,9 @@ def build_svg_prosody_html(
       .pill-toggle.active { background: #e0f2fe; border-color: #0284c7; color: #0369a1; box-shadow: 0 1px 2px rgba(2,132,199,0.12); }
 
       .scale-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 3px 8px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; }
-      .mini-slider { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; color: #334155; }
-      .mini-slider input { width: 66px; accent-color: #0e7490; cursor: pointer; }
-      .mini-val { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; color: #0e7490; font-size: 11px; }
+      .mini-slider { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: #334155; }
+      .mini-slider input { width: 100px; accent-color: #0e7490; cursor: pointer; }
+      .mini-val { min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; color: #0e7490; font-size: 11px; }
       .mini-btn { padding: 3px 8px; border-radius: 5px; border: 1px solid #94a3b8; background: #f8fafc; color: #0f172a; font-size: 11px; font-weight: 600; cursor: pointer; }
       .mini-btn:hover { background: #e2e8f0; }
 
@@ -1255,6 +1282,7 @@ def build_svg_prosody_html(
           <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
           <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
           <label class="pill-toggle" id="lbl_sono"><input type="checkbox" id="chk_sono"> Sonogram</label>
+          <label class="pill-toggle" id="lbl_formants"><input type="checkbox" id="chk_formants"> Formants</label>
           <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
           <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
           <label class="pill-toggle" id="lbl_words"><input type="checkbox" id="chk_words"> Words</label>
@@ -1269,7 +1297,7 @@ def build_svg_prosody_html(
 
             <label class="mini-slider" title="Pitch Vertical Scale">
               <span>Pitch Y</span>
-              <input id="pt_pyscale" type="range" min="0.4" max="2.2" step="0.1" value="{default_pitch_y_scale:.1f}"/>
+              <input id="pt_pyscale" type="range" min="0.3" max="3.0" step="0.1" value="{default_pitch_y_scale:.1f}"/>
               <span id="pt_pyscale_val" class="mini-val">{default_pitch_y_scale:.1f}x</span>
             </label>
 
@@ -1309,6 +1337,7 @@ def build_svg_prosody_html(
       const chkPitch = document.getElementById("chk_pitch");
       const chkWave = document.getElementById("chk_wave");
       const chkSono = document.getElementById("chk_sono");
+      const chkFormants = document.getElementById("chk_formants");
       const chkText = document.getElementById("chk_text");
       const chkIpa = document.getElementById("chk_ipa");
       const chkWords = document.getElementById("chk_words");
@@ -1430,6 +1459,7 @@ def build_svg_prosody_html(
           [chkPitch, document.getElementById("lbl_pitch")],
           [chkWave, document.getElementById("lbl_wave")],
           [chkSono, document.getElementById("lbl_sono")],
+          [chkFormants, document.getElementById("lbl_formants")],
           [chkText, document.getElementById("lbl_text")],
           [chkIpa, document.getElementById("lbl_ipa")],
           [chkWords, document.getElementById("lbl_words")],
@@ -1446,12 +1476,16 @@ def build_svg_prosody_html(
         const pOn = chkPitch.checked;
         const wOn = chkWave.checked;
         const sOn = chkSono ? chkSono.checked : false;
+        const fOn = chkFormants ? chkFormants.checked : false;
         const tOn = chkText.checked;
         const iOn = chkIpa.checked;
         const woOn = chkWords.checked;
 
         svg.querySelectorAll(".sonogram-layer").forEach(el => {{
           el.style.display = sOn ? "inline" : "none";
+        }});
+        svg.querySelectorAll(".formant-layer").forEach(el => {{
+          el.style.display = fOn ? "inline" : "none";
         }});
         svg.querySelectorAll(".pitch-curve-layer, .pitch-ref-layer").forEach(el => {{
           el.style.display = pOn ? "inline" : "none";
@@ -1476,7 +1510,7 @@ def build_svg_prosody_html(
         }}
       }}
 
-      [chkPitch, chkWave, chkSono, chkIpa, chkWords].forEach(el => {{
+      [chkPitch, chkWave, chkSono, chkFormants, chkIpa, chkWords].forEach(el => {{
         if (el) el.addEventListener("change", applyLayerVisibility);
       }});
       if (chkText) {{

@@ -775,3 +775,69 @@ def extract_sonogram_slice_png_b64(
         return base64.b64encode(buf.getvalue()).decode("ascii") if "base64" in globals() else __import__("base64").b64encode(buf.getvalue()).decode("ascii")
     finally:
         plt.close(fig)
+
+
+def extract_formants_bytes(
+    wav_bytes: bytes,
+    max_formant_hz: float = 5000.0,
+    time_step: float = 0.010,
+    energy_gate_thresh: float = 0.07,
+) -> dict:
+    """
+    Extract F1, F2, F3 formant tracks using Parselmouth (Burg method),
+    gated by RMS energy so unvoiced/silent pauses stay clean.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(wav_bytes)
+        tmp_path = tmp.name
+
+    try:
+        snd = parselmouth.Sound(tmp_path)
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    sr = snd.sampling_frequency
+    samples = snd.values[0]
+    duration = snd.get_total_duration()
+    peak = np.max(np.abs(samples)) + 1e-8
+    norm_s = samples / peak
+
+    formant_obj = snd.to_formant_burg(
+        time_step=time_step,
+        max_number_of_formants=5,
+        maximum_formant=max_formant_hz,
+        window_length=0.025,
+        pre_emphasis_from=50.0,
+    )
+
+    times = np.arange(0.0, duration, time_step)
+    win_half = max(int(0.010 * sr), 8)
+    f1_list, f2_list, f3_list = [], [], []
+    valid_mask = []
+
+    for t in times:
+        c = int(t * sr)
+        i0 = max(0, c - win_half)
+        i1 = min(len(norm_s), c + win_half)
+        rms = float(np.sqrt(np.mean(norm_s[i0:i1] ** 2))) if i1 > i0 else 0.0
+        is_active = rms >= energy_gate_thresh
+        valid_mask.append(is_active)
+
+        f1 = formant_obj.get_value_at_time(1, float(t))
+        f2 = formant_obj.get_value_at_time(2, float(t))
+        f3 = formant_obj.get_value_at_time(3, float(t))
+
+        f1_list.append(float(f1) if (is_active and not np.isnan(f1) and 100.0 <= f1 <= 1200.0) else np.nan)
+        f2_list.append(float(f2) if (is_active and not np.isnan(f2) and 500.0 <= f2 <= 3200.0) else np.nan)
+        f3_list.append(float(f3) if (is_active and not np.isnan(f3) and 1200.0 <= f3 <= 4500.0) else np.nan)
+
+    return {
+        "times": times,
+        "f1": np.array(f1_list, dtype=float),
+        "f2": np.array(f2_list, dtype=float),
+        "f3": np.array(f3_list, dtype=float),
+        "max_freq_hz": float(max_formant_hz),
+    }
