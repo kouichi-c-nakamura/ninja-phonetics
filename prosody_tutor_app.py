@@ -927,8 +927,8 @@ def build_svg_prosody_html(
                 if s.get("stress") == 2:
                     focus_intervals.append((float(s["start"]) - 0.015, float(s["end"]) + 0.015))
 
-            fill_c = "#FFF4EC" if has_nuc else ("#F8F9FA" if w_i % 2 == 0 else "#FFFFFF")
-            stroke_c = "#F4A261" if has_nuc else "#CED4DA"
+            fill_c = "#F8F9FA" if w_i % 2 == 0 else "#FFFFFF"
+            stroke_c = "#CED4DA"
             svg_parts.append(
                 f'<rect class="word-box" data-t0="{float(w_item["start"]):.4f}" '
                 f'x="{wx0:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" height="{max(6.0, box_bot - box_top):.1f}" '
@@ -962,9 +962,9 @@ def build_svg_prosody_html(
                 fx_s = left_m + (ft_s - t_start) * px_per_sec
                 f_paths = ['<g class="formant-layer" style="display:none;">']
                 formant_meta = (
-                    ("f1", "#EF4444", "F1 (First Formant · vowel height)"),
-                    ("f2", "#3B82F6", "F2 (Second Formant · vowel backness)"),
-                    ("f3", "#10B981", "F3 (Third Formant · r-coloring)"),
+                    ("f1", "#DC2626", "F1 (First Formant · vowel height)"),
+                    ("f2", "#EA580C", "F2 (Second Formant · vowel backness)"),
+                    ("f3", "#CA8A04", "F3 (Third Formant · r-coloring)"),
                 )
                 for f_key, f_col, f_label in formant_meta:
                     f_vals = formants_data[f_key][f_mask]
@@ -1012,9 +1012,7 @@ def build_svg_prosody_html(
 
             pitch_segs = ['<g class="pitch-curve-layer">']
             for k in range(len(pt_s) - 1):
-                tm = 0.5 * (pt_s[k] + pt_s[k + 1])
-                is_nuc = any(f0 <= tm <= f1 for f0, f1 in focus_intervals)
-                col = "#F26419" if is_nuc else "#1E8494"
+                col = "#1E8494"
                 dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="4,4" stroke-opacity="0.5"'
                 pitch_segs.append(
                     f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
@@ -1054,7 +1052,7 @@ def build_svg_prosody_html(
                 for k in range(len(wx_s))
             )
             svg_parts.append(
-                f'<path id="wave_mod_{l_idx}" class="wave-mod-layer" d="{d_wave_mod}" fill="none" stroke="#495057" stroke-width="0.75" stroke-opacity="0.62"/>'
+                f'<path id="wave_mod_{l_idx}" class="wave-mod-layer" d="{d_wave_mod}" fill="none" stroke="#1E8494" stroke-width="0.75" stroke-opacity="0.52"/>'
                 f'<path id="wave_flat_{l_idx}" class="wave-flat-layer" d="{d_wave_flat}" fill="none" stroke="#1E8494" stroke-width="0.85" stroke-opacity="0.78" style="display:none;"/>'
             )
             wave_js_payload = {
@@ -1074,7 +1072,7 @@ def build_svg_prosody_html(
 
             w_text = w_item["word"]
             w_ipa = _resolve_word_ipa(w_item, key_ipa_map)
-            w_color = "#F26419" if has_nuc else ("#2B2D42" if has_lex else "#6C757D")
+            w_color = "#2B2D42" if (has_nuc or has_lex) else "#6C757D"
             w_weight = "700" if (has_nuc or has_lex) else "400"
             w_size = float(font_px) + (2.0 if has_nuc else 0.0)
 
@@ -1341,11 +1339,10 @@ def build_svg_prosody_html(
         </div>
 
         <div id="pt_legend_bar" class="pt-legend-bar">
-          <span class="legend-item"><span class="legend-swatch" style="background:#1E8494;"></span>Pitch (F0)</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#F26419;"></span>Nuclear Focus</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#EF4444;"></span>F1 (Height)</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#3B82F6;"></span>F2 (Backness)</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#10B981;"></span>F3 (R-color)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#1E8494;"></span>Pitch (F0) &amp; Wave</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#DC2626;"></span>F1 (Height)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#EA580C;"></span>F2 (Backness)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#CA8A04;"></span>F3 (R-color)</span>
         </div>
       </div>
 
