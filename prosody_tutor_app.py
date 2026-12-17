@@ -1131,6 +1131,8 @@ def build_svg_prosody_html(
                 "idx": l_idx,
                 "t0": float(t_start),
                 "t1": float(t_end),
+                "x0": round(float(x0), 2),
+                "x1": round(float(x1), 2),
                 "box_top": round(float(box_top), 2),
                 "box_bot": round(float(box_bot), 2),
                 "y_floor": round(float(y_floor), 2),
@@ -1813,6 +1815,23 @@ def build_svg_prosody_html(
         pt.x = ev.clientX;
         pt.y = ev.clientY;
         const loc = pt.matrixTransform(ctm.inverse());
+
+        // 1. Upper/plot zone: exact time-coordinate replay
+        for (const ln of LINES) {{
+          if (loc.x >= ln.x0 && loc.x <= ln.x1 && loc.y >= ln.box_top && loc.y <= ln.y_floor) {{
+            if (ninjaActive) stopNinja();
+            const frac = (loc.x - ln.x0) / Math.max(ln.x1 - ln.x0, 1e-6);
+            const exactT = ln.t0 + Math.max(0, Math.min(1, frac)) * (ln.t1 - ln.t0);
+            audio.playbackRate = getManualSpeed();
+            audio.currentTime = Math.max(0, exactT);
+            audio.play();
+            playBtn.textContent = "⏸ Pause";
+            requestAnimationFrame(syncVisuals);
+            return;
+          }}
+        }}
+
+        // 2. Lower/text zone: word-based replay
         for (const w of WORDS) {{
           if (loc.x >= w.x0 && loc.x <= w.x1 && loc.y >= w.y0 && loc.y <= w.y1) {{
             if (ninjaActive) stopNinja();
