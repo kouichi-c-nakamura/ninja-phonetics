@@ -75,7 +75,7 @@ VOICE_CATALOG: dict[str, dict[str, str]] = {
     },
 }
 
-MAX_WINDOW_SEC = 30.0
+MAX_WINDOW_SEC = 60.0
 FIXED_NINJA_SEQUENCE = [0.6, 0.6, 0.6] + [round(0.7 + 0.1 * i, 1) for i in range(14)]
 
 COMMON_WORD_IPA_FALLBACK: dict[str, str] = {
@@ -2143,8 +2143,13 @@ def main() -> None:
     raw_wav = active["raw_wav"]
     full_dur = get_wav_duration(raw_wav)
 
-    st.markdown("**音声全体バー & 練習区間（start 〜 end / 最長30秒）**")
+    st.markdown("**音声全体バー & 練習区間（start 〜 end / 最長60秒）**")
     st.audio(raw_wav, format="audio/wav")
+
+    active_key = st.session_state["tutor_active_key"]
+    if st.session_state.get("tutor_window_for_key") != active_key:
+        st.session_state["tutor_window"] = (0.0, float(round(min(full_dur, MAX_WINDOW_SEC), 2)))
+        st.session_state["tutor_window_for_key"] = active_key
 
     st.session_state.setdefault("tutor_window", (0.0, float(round(min(full_dur, MAX_WINDOW_SEC), 2))))
     cur_s, cur_e = st.session_state["tutor_window"]
