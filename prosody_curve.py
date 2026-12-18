@@ -241,8 +241,8 @@ def align_syllables_mms_fa(wav_bytes: bytes, prosody_plan: dict) -> list[list[di
                 t0 = spans[0].start * ratio
                 t1 = spans[-1].end * ratio
             syl_records.append({
-                "text": syl["text"],
-                "stress": int(syl["stress"]),
+                "text": syl.get("text", ""),
+                "stress": int(syl.get("stress", 0)),
                 "start": float(t0),
                 "end": float(t1),
             })
