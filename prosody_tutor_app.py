@@ -2029,32 +2029,55 @@ def _compute_line_pitch_correlation(
     my_line: list[dict],
     my_prosody: dict,
     n_points: int = 120,
-) -> float | None:
-    """Compute Pearson correlation (r) between time-normalized F0 contours of two lines."""
+) -> dict[str, float | None]:
+    """Compute voiced-only pitch (F0) and energy-envelope Pearson correlations."""
+    result: dict[str, float | None] = {"pitch": None, "energy": None}
     if not model_line or not my_line:
-        return None
+        return result
 
-    def _sample_norm_curve(line: list[dict], pros: dict) -> np.ndarray | None:
+    def _sample_series(line: list[dict], pros: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         t0 = max(0.0, float(line[0]["start"]) - 0.02)
         t1 = float(line[-1]["end"]) + 0.02
         if t1 - t0 < 0.08:
             return None
         pt = np.asarray(pros["times"], dtype=float)
         pn = np.asarray(pros["norm_pitch"], dtype=float)
+        pv = np.asarray(pros.get("voiced_mask", np.ones_like(pt, dtype=bool)), dtype=bool)
+        pe = np.asarray(pros.get("norm_energy", np.zeros_like(pt, dtype=float)), dtype=float)
         mask = (pt >= t0) & (pt <= t1)
         if np.sum(mask) < 4:
             return None
         grid = np.linspace(float(pt[mask][0]), float(pt[mask][-1]), n_points)
-        return np.interp(grid, pt[mask], pn[mask])
+        p_interp = np.interp(grid, pt[mask], pn[mask])
+        e_interp = np.interp(grid, pt[mask], pe[mask])
+        v_interp = np.interp(grid, pt[mask], pv[mask].astype(float)) >= 0.5
+        return p_interp, e_interp, v_interp
 
-    c_m = _sample_norm_curve(model_line, model_prosody)
-    c_u = _sample_norm_curve(my_line, my_prosody)
-    if c_m is None or c_u is None:
-        return None
-    if float(np.std(c_m)) < 1e-6 or float(np.std(c_u)) < 1e-6:
-        return None
-    r_val = float(np.corrcoef(c_m, c_u)[0, 1])
-    return r_val if np.isfinite(r_val) else None
+    s_m = _sample_series(model_line, model_prosody)
+    s_u = _sample_series(my_line, my_prosody)
+    if s_m is None or s_u is None:
+        return result
+
+    p_m, e_m, v_m = s_m
+    p_u, e_u, v_u = s_u
+
+    # 1. Voiced-only pitch correlation (ignores unvoiced consonants / silence gaps)
+    both_voiced = v_m & v_u
+    if np.sum(both_voiced) >= 10:
+        pm_v = p_m[both_voiced]
+        pu_v = p_u[both_voiced]
+        if float(np.std(pm_v)) >= 1e-6 and float(np.std(pu_v)) >= 1e-6:
+            r_p = float(np.corrcoef(pm_v, pu_v)[0, 1])
+            if np.isfinite(r_p):
+                result["pitch"] = r_p
+
+    # 2. Energy envelope correlation (rhythm / stress beats)
+    if float(np.std(e_m)) >= 1e-6 and float(np.std(e_u)) >= 1e-6:
+        r_e = float(np.corrcoef(e_m, e_u)[0, 1])
+        if np.isfinite(r_e):
+            result["energy"] = r_e
+
+    return result
 
 
 def build_comparison_html(
@@ -2079,7 +2102,7 @@ def build_comparison_html(
             model_wav, model_lines, model_prosody, "cmp_m", "#1E8494", "Model Voice", font_px
         )
         u_svg, u_js = _build_single_track_svg_panel(
-            my_wav, my_lines, my_prosody, "cmp_u", "#7C3AED", "My Voice", font_px
+            my_wav, my_lines, my_prosody, "cmp_u", "#EA580C", "My Voice", font_px
         )
         m_js_all.extend(m_js)
         u_js_all.extend(u_js)
@@ -2093,16 +2116,19 @@ def build_comparison_html(
         for i in range(n_pairs):
             r_badge = ""
             if i < len(model_lines) and i < len(my_lines):
-                r_val = _compute_line_pitch_correlation(
+                corrs = _compute_line_pitch_correlation(
                     model_lines[i], model_prosody, my_lines[i], my_prosody
                 )
-                if r_val is not None:
-                    r_color = "#059669" if r_val >= 0.7 else ("#D97706" if r_val >= 0.4 else "#64748B")
-                    r_badge = (
-                        f' <span style="display:inline-block;margin-left:8px;padding:1px 8px;'
-                        f'border-radius:999px;font-size:10.5px;font-weight:700;color:#fff;'
-                        f'background:{r_color};">r = {r_val:+.2f}</span>'
-                    )
+                badge_parts: list[str] = []
+                for lbl, r_val in (("Pitch", corrs["pitch"]), ("Energy", corrs["energy"])):
+                    if r_val is not None:
+                        r_color = "#059669" if r_val >= 0.7 else ("#D97706" if r_val >= 0.4 else "#64748B")
+                        badge_parts.append(
+                            f'<span style="display:inline-block;margin-left:6px;padding:1px 8px;'
+                            f'border-radius:999px;font-size:10.5px;font-weight:700;color:#fff;'
+                            f'background:{r_color};">{lbl} r = {r_val:+.2f}</span>'
+                        )
+                r_badge = "".join(badge_parts)
             pair_parts: list[str] = [f'<div class="cmp-pair-hdr">Line {i + 1}{r_badge}</div>']
             if i < len(model_lines) and model_lines[i]:
                 ms, mj = _build_single_track_svg_panel(
@@ -2112,7 +2138,7 @@ def build_comparison_html(
                 pair_parts.append(f'<div class="cmp-sub-track">{ms}</div>')
             if i < len(my_lines) and my_lines[i]:
                 us, uj = _build_single_track_svg_panel(
-                    my_wav, [my_lines[i]], my_prosody, f"cmp_u_{i}", "#7C3AED", "My Voice", font_px
+                    my_wav, [my_lines[i]], my_prosody, f"cmp_u_{i}", "#EA580C", "My Voice", font_px
                 )
                 u_js_all.extend(uj)
                 pair_parts.append(f'<div class="cmp-sub-track">{us}</div>')
@@ -2133,7 +2159,8 @@ def build_comparison_html(
         n_pairs = max(len(m_snapped), len(u_snapped))
         vb_w, left_m, base_plot_w, y_span, base_wave_amp = 1168, 68.0, 1080.0, 130.0, 44.0
         row_h = y_span + font_px + 36.0
-        vb_h = int(round(max(1, n_pairs) * row_h + 16.0))
+        top_pad = 22.0
+        vb_h = int(round(top_pad + max(1, n_pairs) * row_h + 16.0))
         parts: list[str] = []
 
         for i in range(n_pairs):
@@ -2141,7 +2168,7 @@ def build_comparison_html(
             us_info = _line_series(u_snapped, my_prosody, i)
             max_dur = max(ms_info[3] if ms_info else 0.2, us_info[3] if us_info else 0.2)
             px_per_sec = base_plot_w / max_dur
-            y_base = 8.0 + i * row_h
+            y_base = top_pad + i * row_h
             y_floor = y_base + y_span
             y_top = y_floor - y_span
             y_mid = y_floor - y_span * 0.5
@@ -2154,17 +2181,20 @@ def build_comparison_html(
                 f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
             )
             if ms_info and us_info:
-                r_val = _compute_line_pitch_correlation(
+                corrs = _compute_line_pitch_correlation(
                     ms_info[0], model_prosody, us_info[0], my_prosody
                 )
-                if r_val is not None:
-                    r_color = "#059669" if r_val >= 0.7 else ("#D97706" if r_val >= 0.4 else "#64748B")
-                    parts.append(
-                        f'<text x="{x0 + 4:.1f}" y="{y_top + 12:.1f}" font-size="10.5" font-weight="700" '
-                        f'fill="{r_color}">r = {r_val:+.2f}</text>'
-                    )
+                badge_x = x0 + 4.0
+                for lbl, r_val in (("P", corrs["pitch"]), ("E", corrs["energy"])):
+                    if r_val is not None:
+                        r_color = "#059669" if r_val >= 0.7 else ("#D97706" if r_val >= 0.4 else "#64748B")
+                        parts.append(
+                            f'<text x="{badge_x:.1f}" y="{y_top - 4:.1f}" font-size="10.5" font-weight="700" '
+                            f'fill="{r_color}">{lbl}: {r_val:+.2f}</text>'
+                        )
+                        badge_x += 62.0
 
-            for info, color, is_model in ((ms_info, "#1E8494", True), (us_info, "#7C3AED", False)):
+            for info, color, is_model in ((ms_info, "#1E8494", True), (us_info, "#EA580C", False)):
                 if not info:
                     continue
                 lw, t_start, t_end, dur, pros = info
@@ -2219,7 +2249,7 @@ def build_comparison_html(
             '<div class="cmp-track-box">'
             '<div class="cmp-track-hdr" style="color:#334155;">'
             '<span style="color:#1E8494;">■ Model Voice</span> &nbsp; '
-            '<span style="color:#7C3AED;">■ My Voice</span> &nbsp; (Pitch + Soundwave Overlay)'
+            '<span style="color:#EA580C;">■ My Voice</span> &nbsp; (Pitch + Soundwave Overlay)'
             '</div>'
             f'<svg id="cmp_ov_svg" viewBox="0 0 {vb_w} {vb_h}" style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
             + "".join(parts)
@@ -2233,7 +2263,7 @@ def build_comparison_html(
       .cmp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
       .cmp-btn { padding: 6px 14px; border-radius: 7px; border: none; color: #fff; font-weight: 700; font-size: 13px; cursor: pointer; }
       .btn-model { background: #1E8494; }
-      .btn-mine { background: #7C3AED; }
+      .btn-mine { background: #EA580C; }
       .btn-stop { background: #475569; }
       .cmp-track-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin-bottom: 10px; background: #f8fafc; }
       .cmp-track-hdr { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
