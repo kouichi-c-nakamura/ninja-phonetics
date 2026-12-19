@@ -1927,98 +1927,38 @@ def _build_single_track_svg_panel(
     hz_lo, hz_mid, hz_hi = prosody.get("hz_bounds", (75.0, 150.0, 300.0))
     norm_mid = float(prosody.get("norm_mid", 0.5))
 
-    line_spans = []
-    for lw in valid_lines:
-        t0 = max(0.0, lw[0]["start"] - 0.05)
-        t1 = lw[-1]["end"] + 0.06
-        line_spans.append((t0, t1, max(0.2, t1 - t0)))
-    max_dur = max((sp[2] for sp in line_spans), default=1.0)
+def _compute_line_pitch_correlation(
+    model_line: list[dict],
+    model_prosody: dict,
+    my_line: list[dict],
+    my_prosody: dict,
+    n_points: int = 120,
+) -> float | None:
+    """Compute Pearson correlation (r) between time-normalized F0 contours of two lines."""
+    if not model_line or not my_line:
+        return None
 
-    base_plot_w = 1080.0
-    left_m = 68.0
-    right_m = 20.0
-    vb_w = int(round(left_m + base_plot_w + right_m))
-    px_per_sec = base_plot_w / max(max_dur, 0.5)
-    y_span = 110.0
-    base_wave_amp = 40.0
-    row_h = y_span + font_px + 34.0
-    vb_h = int(round(max(1, len(valid_lines)) * row_h + 12.0))
+    def _sample_norm_curve(line: list[dict], pros: dict) -> np.ndarray | None:
+        t0 = max(0.0, float(line[0]["start"]) - 0.02)
+        t1 = float(line[-1]["end"]) + 0.02
+        if t1 - t0 < 0.08:
+            return None
+        pt = np.asarray(pros["times"], dtype=float)
+        pn = np.asarray(pros["norm_pitch"], dtype=float)
+        mask = (pt >= t0) & (pt <= t1)
+        if np.sum(mask) < 4:
+            return None
+        grid = np.linspace(float(pt[mask][0]), float(pt[mask][-1]), n_points)
+        return np.interp(grid, pt[mask], pn[mask])
 
-    parts: list[str] = []
-    js_lines: list[dict] = []
-
-    for l_idx, (lw, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
-        y_base = 8.0 + l_idx * row_h
-        y_floor = y_base + y_span
-        y_top = y_floor - y_span
-        y_mid = y_floor - y_span * norm_mid
-        x0 = left_m
-        x1 = left_m + (t_end - t_start) * px_per_sec
-
-        parts.append(
-            f'<text x="12" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="{curve_color}" dominant-baseline="middle">{l_idx + 1}</text>'
-            f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,3"/>'
-            f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4,4"/>'
-            f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
-            f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="8.5" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
-            f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="9" font-weight="700" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
-            f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="8.5" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
-        )
-
-        # Waveform
-        w_mask = (s_times >= t_start) & (s_times <= t_end)
-        if np.sum(w_mask) > 10:
-            wt, wa = s_times[w_mask], s_amps[w_mask]
-            step = max(1, len(wt) // 3000)
-            wt_s, wa_s = wt[::step], wa[::step]
-            p_at_w = np.interp(wt_s, p_times, p_norm)
-            wx_s = left_m + (wt_s - t_start) * px_per_sec
-            wy_s = (y_floor - y_span * p_at_w) - base_wave_amp * wa_s
-            d_w = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_s[k]:.1f}" for k in range(len(wx_s)))
-            parts.append(f'<path d="{d_w}" fill="none" stroke="{curve_color}" stroke-width="0.7" stroke-opacity="0.38"/>')
-
-        # Pitch curve
-        p_mask = (p_times >= t_start) & (p_times <= t_end)
-        if np.sum(p_mask) > 2:
-            pt_s = p_times[p_mask]
-            px_s = left_m + (pt_s - t_start) * px_per_sec
-            py_s = y_floor - y_span * p_norm[p_mask]
-            pv_s = p_voiced[p_mask]
-            for k in range(len(pt_s) - 1):
-                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.5"'
-                parts.append(
-                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
-                    f'stroke="{curve_color}" stroke-width="2.1" stroke-linecap="round"{dash}/>'
-                )
-            parts.append(
-                f'<line id="{prefix}_ph_{l_idx}" x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x0:.1f}" y2="{y_floor:.1f}" '
-                f'stroke="#D90429" stroke-width="1.4" visibility="hidden"/>'
-            )
-            js_lines.append({
-                "idx": l_idx,
-                "t0": float(t_start),
-                "t1": float(t_end),
-                "x0": round(float(x0), 2),
-                "x1": round(float(x1), 2),
-                "y_top": round(float(y_top), 2),
-                "y_floor": round(float(y_floor), 2),
-            })
-
-        # Words
-        for w_item in lw:
-            wx_mid = left_m + (0.5 * (float(w_item["start"]) + float(w_item["end"])) - t_start) * px_per_sec
-            parts.append(
-                f'<text x="{wx_mid:.1f}" y="{y_floor + font_px + 4:.1f}" font-size="{font_px * 0.72:.1f}" '
-                f'font-weight="600" fill="#1E293B" text-anchor="middle">{_svg_escape(w_item.get("word", ""))}</text>'
-            )
-
-    svg = (
-        f'<div class="cmp-track-hdr" style="color:{curve_color};">{_svg_escape(label_text)}</div>'
-        f'<svg id="{prefix}_svg" viewBox="0 0 {vb_w} {vb_h}" style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
-        + "".join(parts)
-        + "</svg>"
-    )
-    return svg, js_lines
+    c_m = _sample_norm_curve(model_line, model_prosody)
+    c_u = _sample_norm_curve(my_line, my_prosody)
+    if c_m is None or c_u is None:
+        return None
+    if float(np.std(c_m)) < 1e-6 or float(np.std(c_u)) < 1e-6:
+        return None
+    r_val = float(np.corrcoef(c_m, c_u)[0, 1])
+    return r_val if np.isfinite(r_val) else None
 
 
 def build_comparison_html(
@@ -2055,7 +1995,19 @@ def build_comparison_html(
         blocks: list[str] = []
         n_pairs = max(len(model_lines), len(my_lines))
         for i in range(n_pairs):
-            pair_parts: list[str] = [f'<div class="cmp-pair-hdr">Line {i + 1}</div>']
+            r_badge = ""
+            if i < len(model_lines) and i < len(my_lines):
+                r_val = _compute_line_pitch_correlation(
+                    model_lines[i], model_prosody, my_lines[i], my_prosody
+                )
+                if r_val is not None:
+                    r_color = "#059669" if r_val >= 0.7 else ("#D97706" if r_val >= 0.4 else "#64748B")
+                    r_badge = (
+                        f' <span style="display:inline-block;margin-left:8px;padding:1px 8px;'
+                        f'border-radius:999px;font-size:10.5px;font-weight:700;color:#fff;'
+                        f'background:{r_color};">r = {r_val:+.2f}</span>'
+                    )
+            pair_parts: list[str] = [f'<div class="cmp-pair-hdr">Line {i + 1}{r_badge}</div>']
             if i < len(model_lines) and model_lines[i]:
                 ms, mj = _build_single_track_svg_panel(
                     model_wav, [model_lines[i]], model_prosody, f"cmp_m_{i}", "#1E8494", "Model Voice", font_px
@@ -2105,6 +2057,16 @@ def build_comparison_html(
                 f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4,4"/>'
                 f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
             )
+            if ms_info and us_info:
+                r_val = _compute_line_pitch_correlation(
+                    ms_info[0], model_prosody, us_info[0], my_prosody
+                )
+                if r_val is not None:
+                    r_color = "#059669" if r_val >= 0.7 else ("#D97706" if r_val >= 0.4 else "#64748B")
+                    parts.append(
+                        f'<text x="{x0 + 4:.1f}" y="{y_top + 12:.1f}" font-size="10.5" font-weight="700" '
+                        f'fill="{r_color}">r = {r_val:+.2f}</text>'
+                    )
 
             for info, color, is_model in ((ms_info, "#1E8494", True), (us_info, "#7C3AED", False)):
                 if not info:
