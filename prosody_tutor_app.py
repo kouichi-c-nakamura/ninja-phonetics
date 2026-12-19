@@ -2030,16 +2030,143 @@ def build_comparison_html(
     my_prosody: dict,
     title_text: str = "Model vs. My Voice",
     font_px: int = 22,
+    layout_mode: str = "Block (A → B)",
     standalone_page: bool = False,
 ) -> str:
-    m_svg, m_js = _build_single_track_svg_panel(
-        model_wav, model_lines, model_prosody, "cmp_m", "#1E8494", "Model Voice", font_px
-    )
-    u_svg, u_js = _build_single_track_svg_panel(
-        my_wav, my_lines, my_prosody, "cmp_u", "#7C3AED", "My Voice", font_px
-    )
     m_b64 = base64.b64encode(model_wav).decode("ascii")
     u_b64 = base64.b64encode(my_wav).decode("ascii")
+    m_js_all: list[dict] = []
+    u_js_all: list[dict] = []
+
+    if layout_mode == "Block (A → B)":
+        m_svg, m_js = _build_single_track_svg_panel(
+            model_wav, model_lines, model_prosody, "cmp_m", "#1E8494", "Model Voice", font_px
+        )
+        u_svg, u_js = _build_single_track_svg_panel(
+            my_wav, my_lines, my_prosody, "cmp_u", "#7C3AED", "My Voice", font_px
+        )
+        m_js_all.extend(m_js)
+        u_js_all.extend(u_js)
+        tracks_html = (
+            f'<div class="cmp-track-box">{m_svg}</div>'
+            f'<div class="cmp-track-box">{u_svg}</div>'
+        )
+    elif layout_mode == "Line by line (ABAB)":
+        blocks: list[str] = []
+        n_pairs = max(len(model_lines), len(my_lines))
+        for i in range(n_pairs):
+            pair_parts: list[str] = [f'<div class="cmp-pair-hdr">Line {i + 1}</div>']
+            if i < len(model_lines) and model_lines[i]:
+                ms, mj = _build_single_track_svg_panel(
+                    model_wav, [model_lines[i]], model_prosody, f"cmp_m_{i}", "#1E8494", "Model Voice", font_px
+                )
+                m_js_all.extend(mj)
+                pair_parts.append(f'<div class="cmp-sub-track">{ms}</div>')
+            if i < len(my_lines) and my_lines[i]:
+                us, uj = _build_single_track_svg_panel(
+                    my_wav, [my_lines[i]], my_prosody, f"cmp_u_{i}", "#7C3AED", "My Voice", font_px
+                )
+                u_js_all.extend(uj)
+                pair_parts.append(f'<div class="cmp-sub-track">{us}</div>')
+            blocks.append(f'<div class="cmp-track-box">{"".join(pair_parts)}</div>')
+        tracks_html = "".join(blocks)
+    else:
+        # Overlay (Model + Mine): Pitch + Soundwave overlaid in teal & violet (no sonogram/formants)
+        def _line_series(lines_list: list[list[dict]], prosody: dict, idx: int):
+            if idx >= len(lines_list) or not lines_list[idx]:
+                return None
+            lw = lines_list[idx]
+            t0 = max(0.0, lw[0]["start"] - 0.05)
+            t1 = lw[-1]["end"] + 0.06
+            return lw, t0, t1, max(0.2, t1 - t0), prosody
+
+        m_snapped = refine_word_boundaries_by_energy(model_lines, model_prosody)
+        u_snapped = refine_word_boundaries_by_energy(my_lines, my_prosody)
+        n_pairs = max(len(m_snapped), len(u_snapped))
+        vb_w, left_m, base_plot_w, y_span, base_wave_amp = 1168, 68.0, 1080.0, 130.0, 44.0
+        row_h = y_span + font_px + 36.0
+        vb_h = int(round(max(1, n_pairs) * row_h + 16.0))
+        parts: list[str] = []
+
+        for i in range(n_pairs):
+            ms_info = _line_series(m_snapped, model_prosody, i)
+            us_info = _line_series(u_snapped, my_prosody, i)
+            max_dur = max(ms_info[3] if ms_info else 0.2, us_info[3] if us_info else 0.2)
+            px_per_sec = base_plot_w / max_dur
+            y_base = 8.0 + i * row_h
+            y_floor = y_base + y_span
+            y_top = y_floor - y_span
+            y_mid = y_floor - y_span * 0.5
+            x0, x1 = left_m, left_m + base_plot_w
+
+            parts.append(
+                f'<text x="14" y="{y_mid:.1f}" font-size="11" font-weight="700" fill="#334155" dominant-baseline="middle">{i + 1}</text>'
+                f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,3"/>'
+                f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4,4"/>'
+                f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
+            )
+
+            for info, color, is_model in ((ms_info, "#1E8494", True), (us_info, "#7C3AED", False)):
+                if not info:
+                    continue
+                lw, t_start, t_end, dur, pros = info
+                p_times = np.asarray(pros["times"], dtype=float)
+                p_norm = np.asarray(pros["norm_pitch"], dtype=float)
+                p_voiced = np.asarray(pros.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
+                s_times = np.asarray(pros["sample_times"], dtype=float)
+                s_amps = np.asarray(pros["norm_samples"], dtype=float)
+
+                w_mask = (s_times >= t_start) & (s_times <= t_end)
+                if np.sum(w_mask) > 10:
+                    wt, wa = s_times[w_mask], s_amps[w_mask]
+                    step = max(1, len(wt) // 2500)
+                    wt_s, wa_s = wt[::step], wa[::step]
+                    p_at_w = np.interp(wt_s, p_times, p_norm)
+                    wx_s = left_m + (wt_s - t_start) * px_per_sec
+                    wy_s = (y_floor - y_span * p_at_w) - base_wave_amp * wa_s
+                    d_w = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_s[k]:.1f}" for k in range(len(wx_s)))
+                    parts.append(f'<path d="{d_w}" fill="none" stroke="{color}" stroke-width="0.7" stroke-opacity="0.28"/>')
+
+                p_mask = (p_times >= t_start) & (p_times <= t_end)
+                if np.sum(p_mask) > 2:
+                    pt_s = p_times[p_mask]
+                    px_s = left_m + (pt_s - t_start) * px_per_sec
+                    py_s = y_floor - y_span * p_norm[p_mask]
+                    pv_s = p_voiced[p_mask]
+                    for k in range(len(pt_s) - 1):
+                        dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.45"'
+                        parts.append(
+                            f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                            f'stroke="{color}" stroke-width="2.3" stroke-linecap="round"{dash}/>'
+                        )
+                    js_entry = {
+                        "idx": i, "t0": float(t_start), "t1": float(t_end),
+                        "x0": round(float(x0), 2), "x1": round(float(x0 + dur * px_per_sec), 2),
+                        "y_top": round(float(y_top), 2), "y_floor": round(float(y_floor), 2),
+                    }
+                    if is_model:
+                        m_js_all.append(js_entry)
+                    else:
+                        u_js_all.append(js_entry)
+
+                if is_model:
+                    for w_item in lw:
+                        wx_mid = left_m + (0.5 * (float(w_item["start"]) + float(w_item["end"])) - t_start) * px_per_sec
+                        parts.append(
+                            f'<text x="{wx_mid:.1f}" y="{y_floor + font_px + 4:.1f}" font-size="{font_px * 0.72:.1f}" '
+                            f'font-weight="600" fill="#1E293B" text-anchor="middle">{_svg_escape(w_item.get("word", ""))}</text>'
+                        )
+
+        tracks_html = (
+            '<div class="cmp-track-box">'
+            '<div class="cmp-track-hdr" style="color:#334155;">'
+            '<span style="color:#1E8494;">■ Model Voice</span> &nbsp; '
+            '<span style="color:#7C3AED;">■ My Voice</span> &nbsp; (Pitch + Soundwave Overlay)'
+            '</div>'
+            f'<svg id="cmp_ov_svg" viewBox="0 0 {vb_w} {vb_h}" style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
+            + "".join(parts)
+            + '</svg></div>'
+        )
 
     css = """
     <style>
@@ -2052,6 +2179,8 @@ def build_comparison_html(
       .btn-stop { background: #475569; }
       .cmp-track-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin-bottom: 10px; background: #f8fafc; }
       .cmp-track-hdr { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+      .cmp-pair-hdr { font-size: 11px; font-weight: 700; color: #64748b; margin-bottom: 4px; }
+      .cmp-sub-track { margin-bottom: 6px; }
     </style>
     """
     body = f"""
@@ -2060,50 +2189,46 @@ def build_comparison_html(
         <button id="btn_play_model" class="cmp-btn btn-model">▶ Play Model</button>
         <button id="btn_play_mine" class="cmp-btn btn-mine">▶ Play My Voice</button>
         <button id="btn_stop_both" class="cmp-btn btn-stop">⏹ Stop</button>
-        <span style="font-size:12px;color:#475569;margin-left:auto;">Click anywhere on either curve to jump &amp; play</span>
+        <span style="font-size:12px;color:#475569;margin-left:auto;">Click anywhere on a curve to jump &amp; play</span>
       </div>
       <audio id="aud_model" preload="metadata" src="data:audio/wav;base64,{m_b64}"></audio>
       <audio id="aud_mine" preload="metadata" src="data:audio/wav;base64,{u_b64}"></audio>
-      <div class="cmp-track-box">{m_svg}</div>
-      <div class="cmp-track-box">{u_svg}</div>
+      {tracks_html}
     </div>
     <script>
     (() => {{
       const audM = document.getElementById("aud_model");
       const audU = document.getElementById("aud_mine");
-      const svgM = document.getElementById("cmp_m_svg");
-      const svgU = document.getElementById("cmp_u_svg");
-      const linesM = {json.dumps(m_js)};
-      const linesU = {json.dumps(u_js)};
+      const linesM = {json.dumps(m_js_all)};
+      const linesU = {json.dumps(u_js_all)};
 
-      function stopAll() {{
-        audM.pause(); audU.pause();
-      }}
+      function stopAll() {{ audM.pause(); audU.pause(); }}
       document.getElementById("btn_play_model").onclick = () => {{ stopAll(); audM.currentTime = 0; audM.play(); }};
       document.getElementById("btn_play_mine").onclick = () => {{ stopAll(); audU.currentTime = 0; audU.play(); }};
       document.getElementById("btn_stop_both").onclick = stopAll;
 
-      function wireClick(svg, aud, lines) {{
-        if (!svg) return;
+      document.querySelectorAll("svg[id^='cmp_']").forEach(svg => {{
+        const isModelOnly = svg.id.startsWith("cmp_m");
+        const isOverlay = svg.id === "cmp_ov_svg";
+        const targetAud = isModelOnly || isOverlay ? audM : audU;
+        const targetLines = isModelOnly || isOverlay ? linesM : linesU;
         svg.addEventListener("click", (ev) => {{
           const ctm = svg.getScreenCTM();
           if (!ctm) return;
           const pt = svg.createSVGPoint();
           pt.x = ev.clientX; pt.y = ev.clientY;
           const loc = pt.matrixTransform(ctm.inverse());
-          for (const ln of lines) {{
+          for (const ln of targetLines) {{
             if (loc.x >= ln.x0 && loc.x <= ln.x1 && loc.y >= ln.y_top && loc.y <= ln.y_floor) {{
               stopAll();
               const frac = (loc.x - ln.x0) / Math.max(ln.x1 - ln.x0, 1e-6);
-              aud.currentTime = Math.max(0, ln.t0 + Math.max(0, Math.min(1, frac)) * (ln.t1 - ln.t0));
-              aud.play();
+              targetAud.currentTime = Math.max(0, ln.t0 + Math.max(0, Math.min(1, frac)) * (ln.t1 - ln.t0));
+              targetAud.play();
               return;
             }}
           }}
         }});
-      }}
-      wireClick(svgM, audM, linesM);
-      wireClick(svgU, audU, linesU);
+      }});
     }})();
     </script>
     """
@@ -2491,7 +2616,7 @@ def main() -> None:
         hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s)"
         view_mode = st.radio(
             "表示モード",
-            options=["Standard (Model only)", "Compare (Model vs. My Voice)"],
+            options=["Model only", "Compare (Model vs. My Voice)"],
             horizontal=True,
             key="tutor_view_mode",
         )
@@ -2539,6 +2664,12 @@ def main() -> None:
 
             my_entry = st.session_state["tutor_my_voice_cache"].get(active_key)
             if my_entry:
+                cmp_layout = st.radio(
+                    "比較レイアウト",
+                    options=["Block (A → B)", "Line by line (ABAB)", "Overlay (Model + Mine)"],
+                    horizontal=True,
+                    key="cmp_layout_mode",
+                )
                 my_regrouped = regroup_lines_smart(
                     my_entry["aligned_lines"],
                     max_words_per_line=max_words_line,
@@ -2554,6 +2685,7 @@ def main() -> None:
                     my_prosody=my_entry["prosody"],
                     title_text=f"Compare: {hdr_title}",
                     font_px=font_px,
+                    layout_mode=cmp_layout,
                     standalone_page=False,
                 )
                 st.iframe(cmp_html, height=min(int(max(620, 260 * max(1, len(regrouped_lines)) + 200)), 820))
@@ -2567,19 +2699,20 @@ def main() -> None:
                     my_prosody=my_entry["prosody"],
                     title_text=f"Compare: {hdr_title}",
                     font_px=font_px,
+                    layout_mode=cmp_layout,
                     standalone_page=True,
                 )
                 st.download_button(
-                    label="📄 比較用 HTML をダウンロード (Model vs. My Voice)",
+                    label=f"📄 比較用 HTML をダウンロード ({cmp_layout})",
                     data=cmp_handout.encode("utf-8"),
                     file_name=f"prosody_compare_{active_key}.html",
                     mime="text/html",
                     use_container_width=True,
                     key="btn_dl_compare_html",
                 )
+                return
             else:
-                st.info("自分の音声を録音またはアップロードして「自分の音声を解析して比較」を押すと、ここに Model（ティール）と My Voice（紫）の比較ビューが表示されます。")
-            return
+                st.caption("↓ モデル音声のお手本を見ながら録音できます。録音後に上の「自分の音声を解析して比較」を押してください。")
 
         preview_html = build_svg_prosody_html(
             wav_bytes=window_wav,
