@@ -2182,6 +2182,11 @@ def main() -> None:
         label="✂️ 選択区間 WAV をダウンロード",
         data=window_wav,
         file_name=f"prosody_clip_{st.session_state['tutor_active_key']}.wav",
+        mime="audio/wav",
+        use_container_width=True,
+        key="btn_dl_clip_wav",
+    )
+
     s1, s2, s3, s4 = st.columns(4)
     font_px = s1.slider(
         "文字サイズ",
