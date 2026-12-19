@@ -932,20 +932,21 @@ def build_svg_prosody_html(
         y_mid = y_floor - y_span * norm_mid
         y_flat_zero = y_floor - y_span * 0.5
 
-        sono_b64 = extract_sonogram_slice_png_b64(
-            sample_times=s_times,
-            norm_samples=s_amps,
-            t_start=t_start,
-            t_end=t_end,
-            max_freq_hz=5000.0,
-            nfft=sonogram_nfft,
-        )
-        if sono_b64:
-            svg_parts.append(
-                f'<image class="sonogram-layer" href="data:image/png;base64,{sono_b64}" '
-                f'x="{x0:.1f}" y="{y_top:.1f}" width="{max(4.0, x1 - x0):.1f}" height="{y_span:.1f}" '
-                f'preserveAspectRatio="none" opacity="0.68" style="display:none;pointer-events:none;"/>'
+        for nfft_opt in (256, 512):
+            sono_b64 = extract_sonogram_slice_png_b64(
+                sample_times=s_times,
+                norm_samples=s_amps,
+                t_start=t_start,
+                t_end=t_end,
+                max_freq_hz=5000.0,
+                nfft=nfft_opt,
             )
+            if sono_b64:
+                svg_parts.append(
+                    f'<image class="sonogram-layer" data-nfft="{nfft_opt}" href="data:image/png;base64,{sono_b64}" '
+                    f'x="{x0:.1f}" y="{y_top:.1f}" width="{max(4.0, x1 - x0):.1f}" height="{y_span:.1f}" '
+                    f'preserveAspectRatio="none" opacity="0.68" style="display:none;pointer-events:none;"/>'
+                )
 
         if formants_data is not None:
             ft_all = formants_data["times"]
@@ -1254,6 +1255,11 @@ def build_svg_prosody_html(
       .pill-toggle input { display: none; }
       .pill-toggle.active { background: #e0f2fe; border-color: #0284c7; color: #0369a1; box-shadow: 0 1px 2px rgba(2,132,199,0.12); }
 
+      .nfft-group { display: none; align-items: center; gap: 4px; padding: 2px 6px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 999px; font-size: 11px; font-weight: 600; color: #475569; }
+      .nfft-group.visible { display: inline-flex; }
+      .nfft-btn { padding: 2px 7px; border-radius: 999px; border: none; background: transparent; color: #475569; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .nfft-btn.active { background: #0e7490; color: #ffffff; }
+
       .scale-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 3px 8px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; }
       .mini-slider { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: #334155; }
       .mini-slider input { width: 100px; accent-color: #0e7490; cursor: pointer; }
@@ -1311,6 +1317,11 @@ def build_svg_prosody_html(
           <label class="pill-toggle active" id="lbl_pitch"><input type="checkbox" id="chk_pitch" checked> Pitch</label>
           <label class="pill-toggle active" id="lbl_wave"><input type="checkbox" id="chk_wave" checked> Soundwave</label>
           <label class="pill-toggle" id="lbl_sono"><input type="checkbox" id="chk_sono"> Sonogram</label>
+          <span id="pt_nfft_group" class="nfft-group" title="Sonogram resolution: 256 (Formant bands) / 512 (Harmonics)">
+            <span>NFFT</span>
+            <button id="btn_nfft_256" type="button" class="nfft-btn">256</button>
+            <button id="btn_nfft_512" type="button" class="nfft-btn active">512</button>
+          </span>
           <label class="pill-toggle" id="lbl_formants"><input type="checkbox" id="chk_formants"> Formants</label>
           <label class="pill-toggle active" id="lbl_text"><input type="checkbox" id="chk_text" checked> Text</label>
           <label class="pill-toggle" id="lbl_ipa"><input type="checkbox" id="chk_ipa"> IPA</label>
@@ -1373,6 +1384,9 @@ def build_svg_prosody_html(
       const chkPitch = document.getElementById("chk_pitch");
       const chkWave = document.getElementById("chk_wave");
       const chkSono = document.getElementById("chk_sono");
+      const nfftGroup = document.getElementById("pt_nfft_group");
+      const btnNfft256 = document.getElementById("btn_nfft_256");
+      const btnNfft512 = document.getElementById("btn_nfft_512");
       const chkFormants = document.getElementById("chk_formants");
       const chkText = document.getElementById("chk_text");
       const chkIpa = document.getElementById("chk_ipa");
@@ -1402,6 +1416,7 @@ def build_svg_prosody_html(
       let userTextPref = true;
       let autoFitLocked = true;
       let stepsMenuOpen = false;
+      let currentNfft = "{512 if int(sonogram_nfft) >= 512 else 256}";
 
       let lastAutoScrolledLine = -1;
 
@@ -1519,8 +1534,16 @@ def build_svg_prosody_html(
         const woOn = chkWords.checked;
 
         svg.querySelectorAll(".sonogram-layer").forEach(el => {{
-          el.style.display = sOn ? "inline" : "none";
+          const elNfft = el.getAttribute("data-nfft") || "512";
+          el.style.display = (sOn && elNfft === currentNfft) ? "inline" : "none";
         }});
+        if (nfftGroup) {{
+          nfftGroup.classList.toggle("visible", sOn);
+        }}
+        if (btnNfft256 && btnNfft512) {{
+          btnNfft256.classList.toggle("active", currentNfft === "256");
+          btnNfft512.classList.toggle("active", currentNfft === "512");
+        }}
         svg.querySelectorAll(".formant-layer").forEach(el => {{
           el.style.display = fOn ? "inline" : "none";
         }});
@@ -1556,6 +1579,18 @@ def build_svg_prosody_html(
       [chkPitch, chkWave, chkSono, chkFormants, chkIpa, chkWords].forEach(el => {{
         if (el) el.addEventListener("change", applyLayerVisibility);
       }});
+      if (btnNfft256) {{
+        btnNfft256.addEventListener("click", () => {{
+          currentNfft = "256";
+          applyLayerVisibility();
+        }});
+      }}
+      if (btnNfft512) {{
+        btnNfft512.addEventListener("click", () => {{
+          currentNfft = "512";
+          applyLayerVisibility();
+        }});
+      }}
       if (chkText) {{
         chkText.addEventListener("change", () => {{
           userTextPref = chkText.checked;
@@ -1881,7 +1916,6 @@ def main() -> None:
     st.session_state.setdefault("tutor_font_px", 24)
     st.session_state.setdefault("tutor_max_words_line", 14)
     st.session_state.setdefault("tutor_max_line_sec", 4.2)
-    st.session_state.setdefault("tutor_sono_nfft", 512)
     st.session_state.setdefault("last_gemini_usage", {
         "model": GEMINI_MODEL_ID,
         "input_tokens": 0,
@@ -2187,7 +2221,7 @@ def main() -> None:
         key="btn_dl_clip_wav",
     )
 
-    s1, s2, s3, s4 = st.columns(4)
+    s1, s2, s3 = st.columns(3)
     font_px = s1.slider(
         "文字サイズ",
         min_value=14,
@@ -2208,11 +2242,6 @@ def main() -> None:
         max_value=8.0,
         step=0.2,
         key="tutor_max_line_sec",
-    )
-    sonogram_nfft = s4.select_slider(
-        "Sonogram NFFT（小=フォルマント帯 / 大=倍音縞）",
-        options=[128, 256, 512, 1024],
-        key="tutor_sono_nfft",
     )
 
     plan = active["plan"]
@@ -2246,7 +2275,6 @@ def main() -> None:
             intent_note=plan.get("intent_note", ""),
             key_ipa=plan.get("key_ipa", []),
             font_px=font_px,
-            sonogram_nfft=sonogram_nfft,
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=False,
         )
@@ -2312,7 +2340,6 @@ def main() -> None:
             intent_note=plan.get("intent_note", ""),
             key_ipa=plan.get("key_ipa", []),
             font_px=font_px,
-            sonogram_nfft=sonogram_nfft,
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=True,
         )
