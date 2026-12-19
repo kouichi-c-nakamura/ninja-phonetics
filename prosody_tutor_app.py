@@ -1907,6 +1907,211 @@ def build_svg_prosody_html(
     return f"{style_css}{body_html}"
 
 
+def _build_single_track_svg_panel(
+    wav_bytes: bytes,
+    aligned_lines: list[list[dict]],
+    prosody: dict,
+    prefix: str,
+    curve_color: str,
+    label_text: str,
+    font_px: int = 22,
+) -> tuple[str, list[dict]]:
+    """Build a compact stacked SVG track for Model or My Voice in comparison mode."""
+    snapped_lines = refine_word_boundaries_by_energy(aligned_lines, prosody)
+    valid_lines = [lw for lw in snapped_lines if lw]
+    p_times = np.asarray(prosody["times"], dtype=float)
+    p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
+    p_voiced = np.asarray(prosody.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
+    s_times = np.asarray(prosody["sample_times"], dtype=float)
+    s_amps = np.asarray(prosody["norm_samples"], dtype=float)
+    hz_lo, hz_mid, hz_hi = prosody.get("hz_bounds", (75.0, 150.0, 300.0))
+    norm_mid = float(prosody.get("norm_mid", 0.5))
+
+    line_spans = []
+    for lw in valid_lines:
+        t0 = max(0.0, lw[0]["start"] - 0.05)
+        t1 = lw[-1]["end"] + 0.06
+        line_spans.append((t0, t1, max(0.2, t1 - t0)))
+    max_dur = max((sp[2] for sp in line_spans), default=1.0)
+
+    base_plot_w = 1080.0
+    left_m = 68.0
+    right_m = 20.0
+    vb_w = int(round(left_m + base_plot_w + right_m))
+    px_per_sec = base_plot_w / max(max_dur, 0.5)
+    y_span = 110.0
+    base_wave_amp = 40.0
+    row_h = y_span + font_px + 34.0
+    vb_h = int(round(max(1, len(valid_lines)) * row_h + 12.0))
+
+    parts: list[str] = []
+    js_lines: list[dict] = []
+
+    for l_idx, (lw, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
+        y_base = 8.0 + l_idx * row_h
+        y_floor = y_base + y_span
+        y_top = y_floor - y_span
+        y_mid = y_floor - y_span * norm_mid
+        x0 = left_m
+        x1 = left_m + (t_end - t_start) * px_per_sec
+
+        parts.append(
+            f'<text x="12" y="{y_mid:.1f}" font-size="10" font-weight="700" fill="{curve_color}" dominant-baseline="middle">{l_idx + 1}</text>'
+            f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,3"/>'
+            f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4,4"/>'
+            f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
+            f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="8.5" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="9" font-weight="700" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="8.5" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+        )
+
+        # Waveform
+        w_mask = (s_times >= t_start) & (s_times <= t_end)
+        if np.sum(w_mask) > 10:
+            wt, wa = s_times[w_mask], s_amps[w_mask]
+            step = max(1, len(wt) // 3000)
+            wt_s, wa_s = wt[::step], wa[::step]
+            p_at_w = np.interp(wt_s, p_times, p_norm)
+            wx_s = left_m + (wt_s - t_start) * px_per_sec
+            wy_s = (y_floor - y_span * p_at_w) - base_wave_amp * wa_s
+            d_w = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_s[k]:.1f}" for k in range(len(wx_s)))
+            parts.append(f'<path d="{d_w}" fill="none" stroke="{curve_color}" stroke-width="0.7" stroke-opacity="0.38"/>')
+
+        # Pitch curve
+        p_mask = (p_times >= t_start) & (p_times <= t_end)
+        if np.sum(p_mask) > 2:
+            pt_s = p_times[p_mask]
+            px_s = left_m + (pt_s - t_start) * px_per_sec
+            py_s = y_floor - y_span * p_norm[p_mask]
+            pv_s = p_voiced[p_mask]
+            for k in range(len(pt_s) - 1):
+                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.5"'
+                parts.append(
+                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                    f'stroke="{curve_color}" stroke-width="2.1" stroke-linecap="round"{dash}/>'
+                )
+            parts.append(
+                f'<line id="{prefix}_ph_{l_idx}" x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x0:.1f}" y2="{y_floor:.1f}" '
+                f'stroke="#D90429" stroke-width="1.4" visibility="hidden"/>'
+            )
+            js_lines.append({
+                "idx": l_idx,
+                "t0": float(t_start),
+                "t1": float(t_end),
+                "x0": round(float(x0), 2),
+                "x1": round(float(x1), 2),
+                "y_top": round(float(y_top), 2),
+                "y_floor": round(float(y_floor), 2),
+            })
+
+        # Words
+        for w_item in lw:
+            wx_mid = left_m + (0.5 * (float(w_item["start"]) + float(w_item["end"])) - t_start) * px_per_sec
+            parts.append(
+                f'<text x="{wx_mid:.1f}" y="{y_floor + font_px + 4:.1f}" font-size="{font_px * 0.72:.1f}" '
+                f'font-weight="600" fill="#1E293B" text-anchor="middle">{_svg_escape(w_item.get("word", ""))}</text>'
+            )
+
+    svg = (
+        f'<div class="cmp-track-hdr" style="color:{curve_color};">{_svg_escape(label_text)}</div>'
+        f'<svg id="{prefix}_svg" viewBox="0 0 {vb_w} {vb_h}" style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
+        + "".join(parts)
+        + "</svg>"
+    )
+    return svg, js_lines
+
+
+def build_comparison_html(
+    model_wav: bytes,
+    model_lines: list[list[dict]],
+    model_prosody: dict,
+    my_wav: bytes,
+    my_lines: list[list[dict]],
+    my_prosody: dict,
+    title_text: str = "Model vs. My Voice",
+    font_px: int = 22,
+    standalone_page: bool = False,
+) -> str:
+    m_svg, m_js = _build_single_track_svg_panel(
+        model_wav, model_lines, model_prosody, "cmp_m", "#1E8494", "Model Voice", font_px
+    )
+    u_svg, u_js = _build_single_track_svg_panel(
+        my_wav, my_lines, my_prosody, "cmp_u", "#7C3AED", "My Voice", font_px
+    )
+    m_b64 = base64.b64encode(model_wav).decode("ascii")
+    u_b64 = base64.b64encode(my_wav).decode("ascii")
+
+    css = """
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 8px; background: #0f172a; }
+      .cmp-card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px; }
+      .cmp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+      .cmp-btn { padding: 6px 14px; border-radius: 7px; border: none; color: #fff; font-weight: 700; font-size: 13px; cursor: pointer; }
+      .btn-model { background: #1E8494; }
+      .btn-mine { background: #7C3AED; }
+      .btn-stop { background: #475569; }
+      .cmp-track-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin-bottom: 10px; background: #f8fafc; }
+      .cmp-track-hdr { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+    </style>
+    """
+    body = f"""
+    <div class="cmp-card">
+      <div class="cmp-toolbar">
+        <button id="btn_play_model" class="cmp-btn btn-model">▶ Play Model</button>
+        <button id="btn_play_mine" class="cmp-btn btn-mine">▶ Play My Voice</button>
+        <button id="btn_stop_both" class="cmp-btn btn-stop">⏹ Stop</button>
+        <span style="font-size:12px;color:#475569;margin-left:auto;">Click anywhere on either curve to jump &amp; play</span>
+      </div>
+      <audio id="aud_model" preload="metadata" src="data:audio/wav;base64,{m_b64}"></audio>
+      <audio id="aud_mine" preload="metadata" src="data:audio/wav;base64,{u_b64}"></audio>
+      <div class="cmp-track-box">{m_svg}</div>
+      <div class="cmp-track-box">{u_svg}</div>
+    </div>
+    <script>
+    (() => {{
+      const audM = document.getElementById("aud_model");
+      const audU = document.getElementById("aud_mine");
+      const svgM = document.getElementById("cmp_m_svg");
+      const svgU = document.getElementById("cmp_u_svg");
+      const linesM = {json.dumps(m_js)};
+      const linesU = {json.dumps(u_js)};
+
+      function stopAll() {{
+        audM.pause(); audU.pause();
+      }}
+      document.getElementById("btn_play_model").onclick = () => {{ stopAll(); audM.currentTime = 0; audM.play(); }};
+      document.getElementById("btn_play_mine").onclick = () => {{ stopAll(); audU.currentTime = 0; audU.play(); }};
+      document.getElementById("btn_stop_both").onclick = stopAll;
+
+      function wireClick(svg, aud, lines) {{
+        if (!svg) return;
+        svg.addEventListener("click", (ev) => {{
+          const ctm = svg.getScreenCTM();
+          if (!ctm) return;
+          const pt = svg.createSVGPoint();
+          pt.x = ev.clientX; pt.y = ev.clientY;
+          const loc = pt.matrixTransform(ctm.inverse());
+          for (const ln of lines) {{
+            if (loc.x >= ln.x0 && loc.x <= ln.x1 && loc.y >= ln.y_top && loc.y <= ln.y_floor) {{
+              stopAll();
+              const frac = (loc.x - ln.x0) / Math.max(ln.x1 - ln.x0, 1e-6);
+              aud.currentTime = Math.max(0, ln.t0 + Math.max(0, Math.min(1, frac)) * (ln.t1 - ln.t0));
+              aud.play();
+              return;
+            }}
+          }}
+        }});
+      }}
+      wireClick(svgM, audM, linesM);
+      wireClick(svgU, audU, linesU);
+    }})();
+    </script>
+    """
+    if standalone_page:
+        return f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{_svg_escape(title_text)}</title>{css}</head><body>{body}</body></html>"
+    return f"{css}{body}"
+
+
 def main() -> None:
     st.title("🎙️ Prosody Tutor (Local)")
     st.session_state.setdefault("tutor_cache", {})
@@ -2237,7 +2442,7 @@ def main() -> None:
         use_container_width=True,
         key="btn_dl_clip_wav",
     )
-    
+
     s1, s2, s3 = st.columns(3)
     font_px = s1.slider(
         "文字サイズ",
@@ -2284,6 +2489,98 @@ def main() -> None:
         )
 
         hdr_title = f"{active['accent']} / {active['voice_label']} ({win_start:.2f}–{win_end:.2f}s)"
+        view_mode = st.radio(
+            "表示モード",
+            options=["Standard (Model only)", "Compare (Model vs. My Voice)"],
+            horizontal=True,
+            key="tutor_view_mode",
+        )
+
+        if view_mode == "Compare (Model vs. My Voice)":
+            st.session_state.setdefault("tutor_my_voice_cache", {})
+            c_src, c_act = st.columns([2.2, 1.8])
+            with c_src:
+                my_src_mode = st.radio(
+                    "自分の音声の入力方法",
+                    options=["マイク録音", "アップロード"],
+                    horizontal=True,
+                    key="cmp_my_src_mode",
+                )
+                if my_src_mode == "マイク録音":
+                    my_audio_obj = st.audio_input("モデルと同じ英文を録音", key="cmp_my_audio_rec")
+                else:
+                    my_audio_obj = st.file_uploader(
+                        "自分の音声ファイルをドロップ",
+                        type=["wav", "mp3", "m4a", "ogg", "flac"],
+                        key="cmp_my_audio_up",
+                    )
+            with c_act:
+                st.write("")
+                st.write("")
+                if st.button("🎙️ 自分の音声を解析して比較", type="primary", use_container_width=True, key="btn_analyze_my_voice"):
+                    if not my_audio_obj:
+                        st.warning("先に自分の音声を録音またはアップロードしてください。")
+                    else:
+                        try:
+                            with st.spinner("自分の音声をアライメント・ピッチ解析中（Gemini API消費ゼロ）..."):
+                                my_wav_bytes = uploaded_audio_to_wav_bytes(my_audio_obj)
+                                align_plan_m, surface_words_m = prepare_alignment_plan_and_surface_map(plan)
+                                my_aligned = align_syllables_mms_fa(my_wav_bytes, align_plan_m)
+                                my_aligned = restore_surface_words_on_aligned_lines(my_aligned, surface_words_m)
+                                my_prosody = extract_radical_prosody_gated_bytes(my_wav_bytes)
+                                st.session_state["tutor_my_voice_cache"][active_key] = {
+                                    "wav": my_wav_bytes,
+                                    "aligned_lines": my_aligned,
+                                    "prosody": my_prosody,
+                                }
+                                st.toast("自分の音声の比較データを生成しました！")
+                        except Exception as cmp_err:
+                            st.error(f"比較解析エラー: {cmp_err}")
+
+            my_entry = st.session_state["tutor_my_voice_cache"].get(active_key)
+            if my_entry:
+                my_regrouped = regroup_lines_smart(
+                    my_entry["aligned_lines"],
+                    max_words_per_line=max_words_line,
+                    max_line_sec=max_line_sec,
+                    source_text=active.get("text", ""),
+                )
+                cmp_html = build_comparison_html(
+                    model_wav=window_wav,
+                    model_lines=regrouped_lines,
+                    model_prosody=cached_analysis["gated_prosody"],
+                    my_wav=my_entry["wav"],
+                    my_lines=my_regrouped,
+                    my_prosody=my_entry["prosody"],
+                    title_text=f"Compare: {hdr_title}",
+                    font_px=font_px,
+                    standalone_page=False,
+                )
+                st.iframe(cmp_html, height=min(int(max(620, 260 * max(1, len(regrouped_lines)) + 200)), 820))
+
+                cmp_handout = build_comparison_html(
+                    model_wav=window_wav,
+                    model_lines=regrouped_lines,
+                    model_prosody=cached_analysis["gated_prosody"],
+                    my_wav=my_entry["wav"],
+                    my_lines=my_regrouped,
+                    my_prosody=my_entry["prosody"],
+                    title_text=f"Compare: {hdr_title}",
+                    font_px=font_px,
+                    standalone_page=True,
+                )
+                st.download_button(
+                    label="📄 比較用 HTML をダウンロード (Model vs. My Voice)",
+                    data=cmp_handout.encode("utf-8"),
+                    file_name=f"prosody_compare_{active_key}.html",
+                    mime="text/html",
+                    use_container_width=True,
+                    key="btn_dl_compare_html",
+                )
+            else:
+                st.info("自分の音声を録音またはアップロードして「自分の音声を解析して比較」を押すと、ここに Model（ティール）と My Voice（紫）の比較ビューが表示されます。")
+            return
+
         preview_html = build_svg_prosody_html(
             wav_bytes=window_wav,
             aligned_lines=regrouped_lines,
