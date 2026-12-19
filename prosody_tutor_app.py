@@ -1915,6 +1915,8 @@ def _build_single_track_svg_panel(
     curve_color: str,
     label_text: str,
     font_px: int = 22,
+    formants_data: dict | None = None,
+    include_sonogram: bool = True,
 ) -> tuple[str, list[dict]]:
     """Build a compact stacked SVG track for Model or My Voice in comparison mode."""
     snapped_lines = refine_word_boundaries_by_energy(aligned_lines, prosody)
@@ -1935,14 +1937,14 @@ def _build_single_track_svg_panel(
         line_spans.append((t0, t1, max(0.2, t1 - t0)))
     max_dur = max((sp[2] for sp in line_spans), default=1.0)
 
-    base_plot_w = 1080.0
+    base_plot_w = 1040.0
     left_m = 68.0
-    right_m = 20.0
+    right_m = 56.0
     vb_w = int(round(left_m + base_plot_w + right_m))
     px_per_sec = base_plot_w / max(max_dur, 0.5)
 
-    y_span = 115.0
-    base_wave_amp = 40.0
+    y_span = 128.0
+    base_wave_amp = 42.0
     row_h = y_span + font_px + 34.0
     top_pad = 22.0
     vb_h = int(round(top_pad + row_h * n_lines + 10.0))
@@ -1957,19 +1959,112 @@ def _build_single_track_svg_panel(
         y_floor = y_base + y_span + 6.0
         y_top = y_floor - y_span
         y_mid = y_floor - y_span * norm_mid
+        y_flat_zero = y_floor - y_span * 0.5
         x0 = left_m
         x1 = left_m + (t_end - t_start) * px_per_sec
 
         svg_parts.append(
             f'<text x="16" y="{y_mid:.1f}" font-size="10.5" font-weight="700" fill="#475569" dominant-baseline="middle">{l_idx + 1}</text>'
+        )
+
+        # 1. Sonogram slices (NFFT 256 & 512)
+        if include_sonogram:
+            for nfft_opt in (256, 512):
+                sono_b64 = extract_sonogram_slice_png_b64(
+                    sample_times=s_times,
+                    norm_samples=s_amps,
+                    t_start=t_start,
+                    t_end=t_end,
+                    max_freq_hz=5000.0,
+                    nfft=nfft_opt,
+                )
+                if sono_b64:
+                    svg_parts.append(
+                        f'<image class="cmp-sonogram-layer" data-nfft="{nfft_opt}" href="data:image/png;base64,{sono_b64}" '
+                        f'x="{x0:.1f}" y="{y_top:.1f}" width="{max(4.0, x1 - x0):.1f}" height="{y_span:.1f}" '
+                        f'preserveAspectRatio="none" opacity="0.68" style="display:none;pointer-events:none;"/>'
+                    )
+
+        # 2. Formants (F1 / F2 / F3)
+        if formants_data is not None:
+            ft_all = formants_data["times"]
+            f_max_hz = formants_data["max_freq_hz"]
+            f_mask = (ft_all >= t_start) & (ft_all <= t_end)
+            if np.any(f_mask):
+                ft_s = ft_all[f_mask]
+                fx_s = left_m + (ft_s - t_start) * px_per_sec
+                f_paths = ['<g class="cmp-formant-layer" style="display:none;">']
+                for f_key, f_col, f_label in (
+                    ("f1", "#DC2626", "F1"),
+                    ("f2", "#EA580C", "F2"),
+                    ("f3", "#CA8A04", "F3"),
+                ):
+                    f_vals = formants_data[f_key][f_mask]
+                    segs: list[str] = []
+                    prev_valid = False
+                    prev_t = 0.0
+                    for ft_cur, fx, fv in zip(ft_s, fx_s, f_vals):
+                        if not np.isnan(fv):
+                            fy = y_floor - (fv / f_max_hz) * y_span
+                            if y_top <= fy <= y_floor:
+                                cmd = "L" if (prev_valid and (ft_cur - prev_t) <= 0.035) else "M"
+                                segs.append(f"{cmd}{fx:.1f},{fy:.1f}")
+                                prev_valid = True
+                                prev_t = float(ft_cur)
+                                continue
+                        prev_valid = False
+                    if segs:
+                        f_paths.append(
+                            f'<path d="{" ".join(segs)}" fill="none" stroke="{f_col}" stroke-width="1.6" '
+                            f'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.9"><title>{f_label}</title></path>'
+                        )
+                f_paths.append("</g>")
+                svg_parts.append("".join(f_paths))
+
+        # 3. Right-side 0–5kHz reference axis for Sonogram & Formants
+        sono_ref_parts = ['<g class="cmp-sono-ref-layer" style="display:none;">']
+        for freq_khz in range(0, 6):
+            fy_lbl = y_floor - (freq_khz / 5.0) * y_span
+            lbl_txt = f"{freq_khz}kHz" if freq_khz > 0 else "0"
+            sono_ref_parts.append(
+                f'<text x="{x1 + 6:.1f}" y="{fy_lbl:.1f}" font-size="8.5" fill="#868E96" '
+                f'text-anchor="start" dominant-baseline="middle">{lbl_txt}</text>'
+            )
+        sono_ref_parts.append("</g>")
+        svg_parts.append("".join(sono_ref_parts))
+
+        # 4. Pitch reference + curve inside scalable group
+        grp_id = f"{prefix}_pgrp_{l_idx}"
+        svg_parts.append(
+            f'<g id="{grp_id}" class="cmp-pitch-scale-grp" data-yfloor="{y_floor:.2f}">'
+            f'<g class="cmp-pitch-ref-layer">'
             f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,3"/>'
             f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4,4"/>'
             f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
             f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="9" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
             f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="9.5" font-weight="700" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
             f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+            f'</g>'
         )
 
+        p_mask = (p_times >= t_start) & (p_times <= t_end)
+        if np.sum(p_mask) > 2:
+            pt_s = p_times[p_mask]
+            px_s = left_m + (pt_s - t_start) * px_per_sec
+            py_s = y_floor - y_span * p_norm[p_mask]
+            pv_s = p_voiced[p_mask]
+            svg_parts.append('<g class="cmp-pitch-curve-layer">')
+            for k in range(len(pt_s) - 1):
+                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.45"'
+                svg_parts.append(
+                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                    f'stroke="{curve_color}" stroke-width="2.1" stroke-linecap="round"{dash}/>'
+                )
+            svg_parts.append("</g>")
+        svg_parts.append("</g>")
+
+        # 5. Soundwave (pitch-modulated and flat) with JS payload for live Y scaling
+        wave_js_payload = None
         w_mask = (s_times >= t_start) & (s_times <= t_end)
         if np.sum(w_mask) > 10:
             wt = s_times[w_mask]
@@ -1979,43 +2074,47 @@ def _build_single_track_svg_panel(
             wa_s = wa[::step]
             p_at_w = np.interp(wt_s, p_times, p_norm)
             wx_s = left_m + (wt_s - t_start) * px_per_sec
-            wy_s = (y_floor - y_span * p_at_w) - base_wave_amp * wa_s
-            d_w = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_s[k]:.1f}" for k in range(len(wx_s)))
+            wy_mod = (y_floor - y_span * p_at_w) - base_wave_amp * wa_s
+            wy_flat = y_flat_zero - base_wave_amp * wa_s
+            d_mod = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_mod[k]:.1f}" for k in range(len(wx_s)))
+            d_flat = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_flat[k]:.1f}" for k in range(len(wx_s)))
             svg_parts.append(
-                f'<path d="{d_w}" fill="none" stroke="{curve_color}" stroke-width="0.7" stroke-opacity="0.38"/>'
+                f'<path id="{prefix}_wmod_{l_idx}" class="cmp-wave-mod-layer" d="{d_mod}" fill="none" stroke="{curve_color}" stroke-width="0.7" stroke-opacity="0.42"/>'
+                f'<path id="{prefix}_wflat_{l_idx}" class="cmp-wave-flat-layer" d="{d_flat}" fill="none" stroke="{curve_color}" stroke-width="0.8" stroke-opacity="0.72" style="display:none;"/>'
             )
+            wave_js_payload = {
+                "xs": [round(float(v), 1) for v in wx_s],
+                "p": [round(float(v), 4) for v in p_at_w],
+                "a": [round(float(v), 4) for v in wa_s],
+            }
 
-        p_mask = (p_times >= t_start) & (p_times <= t_end)
         if np.sum(p_mask) > 2:
-            pt_s = p_times[p_mask]
-            px_s = left_m + (pt_s - t_start) * px_per_sec
-            py_s = y_floor - y_span * p_norm[p_mask]
-            pv_s = p_voiced[p_mask]
-            for k in range(len(pt_s) - 1):
-                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.45"'
-                svg_parts.append(
-                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
-                    f'stroke="{curve_color}" stroke-width="2.1" stroke-linecap="round"{dash}/>'
-                )
             js_lines.append({
                 "idx": l_idx,
+                "grp_id": grp_id,
+                "wmod_id": f"{prefix}_wmod_{l_idx}",
+                "wflat_id": f"{prefix}_wflat_{l_idx}",
                 "t0": float(t_start),
                 "t1": float(t_end),
                 "x0": round(float(x0), 2),
                 "x1": round(float(x1), 2),
                 "y_top": round(float(y_top), 2),
                 "y_floor": round(float(y_floor), 2),
+                "y_span": round(float(y_span), 2),
+                "base_wave_amp": round(float(base_wave_amp), 2),
+                "y_flat": round(float(y_flat_zero), 2),
+                "wave": wave_js_payload,
             })
 
         for w_item in line_words:
             wx_mid = left_m + (0.5 * (float(w_item["start"]) + float(w_item["end"])) - t_start) * px_per_sec
             svg_parts.append(
-                f'<text x="{wx_mid:.1f}" y="{y_floor + font_px + 2:.1f}" font-size="{font_px * 0.72:.1f}" '
+                f'<text class="cmp-text-layer" x="{wx_mid:.1f}" y="{y_floor + font_px + 2:.1f}" font-size="{font_px * 0.72:.1f}" '
                 f'font-weight="600" fill="#1E293B" text-anchor="middle">{_svg_escape(w_item.get("word", ""))}</text>'
             )
 
     svg_html = (
-        f'<svg id="{prefix}_svg" viewBox="0 0 {vb_w} {vb_h}" '
+        f'<svg id="{prefix}_svg" class="cmp-svg" viewBox="0 0 {vb_w} {vb_h}" data-vbw="{vb_w}" '
         f'style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
         + "".join(svg_parts)
         + "</svg>"
@@ -2097,12 +2196,41 @@ def build_comparison_html(
     m_js_all: list[dict] = []
     u_js_all: list[dict] = []
 
+    is_overlay = layout_mode == "Overlay (Model + Mine)"
+    model_formants = None
+    my_formants = None
+    if not is_overlay:
+        try:
+            model_formants = extract_formants_bytes(model_wav, max_formant_hz=5000.0)
+        except Exception:
+            model_formants = None
+        try:
+            my_formants = extract_formants_bytes(my_wav, max_formant_hz=5000.0)
+        except Exception:
+            my_formants = None
+
     if layout_mode == "Block (A → B)":
         m_svg, m_js = _build_single_track_svg_panel(
-            model_wav, model_lines, model_prosody, "cmp_m", "#1E8494", "Model Voice", font_px
+            model_wav,
+            model_lines,
+            model_prosody,
+            "cmp_m",
+            "#1E8494",
+            "Model Voice",
+            font_px,
+            formants_data=model_formants,
+            include_sonogram=True,
         )
         u_svg, u_js = _build_single_track_svg_panel(
-            my_wav, my_lines, my_prosody, "cmp_u", "#EA580C", "My Voice", font_px
+            my_wav,
+            my_lines,
+            my_prosody,
+            "cmp_u",
+            "#EA580C",
+            "My Voice",
+            font_px,
+            formants_data=my_formants,
+            include_sonogram=True,
         )
         m_js_all.extend(m_js)
         u_js_all.extend(u_js)
@@ -2132,13 +2260,29 @@ def build_comparison_html(
             pair_parts: list[str] = [f'<div class="cmp-pair-hdr">Line {i + 1}{r_badge}</div>']
             if i < len(model_lines) and model_lines[i]:
                 ms, mj = _build_single_track_svg_panel(
-                    model_wav, [model_lines[i]], model_prosody, f"cmp_m_{i}", "#1E8494", "Model Voice", font_px
+                    model_wav,
+                    [model_lines[i]],
+                    model_prosody,
+                    f"cmp_m_{i}",
+                    "#1E8494",
+                    "Model Voice",
+                    font_px,
+                    formants_data=model_formants,
+                    include_sonogram=True,
                 )
                 m_js_all.extend(mj)
                 pair_parts.append(f'<div class="cmp-sub-track">{ms}</div>')
             if i < len(my_lines) and my_lines[i]:
                 us, uj = _build_single_track_svg_panel(
-                    my_wav, [my_lines[i]], my_prosody, f"cmp_u_{i}", "#EA580C", "My Voice", font_px
+                    my_wav,
+                    [my_lines[i]],
+                    my_prosody,
+                    f"cmp_u_{i}",
+                    "#EA580C",
+                    "My Voice",
+                    font_px,
+                    formants_data=my_formants,
+                    include_sonogram=True,
                 )
                 u_js_all.extend(uj)
                 pair_parts.append(f'<div class="cmp-sub-track">{us}</div>')
@@ -2251,21 +2395,50 @@ def build_comparison_html(
             '<span style="color:#1E8494;">■ Model Voice</span> &nbsp; '
             '<span style="color:#EA580C;">■ My Voice</span> &nbsp; (Pitch + Soundwave Overlay)'
             '</div>'
-            f'<svg id="cmp_ov_svg" viewBox="0 0 {vb_w} {vb_h}" style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
+            f'<svg id="cmp_ov_svg" class="cmp-svg" viewBox="0 0 {vb_w} {vb_h}" data-vbw="{vb_w}" style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
             + "".join(parts)
             + '</svg></div>'
         )
+
+    sono_toggles_html = ""
+    if not is_overlay:
+        sono_toggles_html = """
+        <label class="cmp-pill active" id="cmp_lbl_pitch"><input type="checkbox" id="cmp_chk_pitch" checked> Pitch</label>
+        <label class="cmp-pill active" id="cmp_lbl_wave"><input type="checkbox" id="cmp_chk_wave" checked> Wave</label>
+        <label class="cmp-pill" id="cmp_lbl_sono"><input type="checkbox" id="cmp_chk_sono"> Sonogram</label>
+        <span id="cmp_nfft_group" class="cmp-nfft-group" title="Sonogram resolution">
+          <span>NFFT</span>
+          <button id="cmp_btn_nfft_256" type="button" class="cmp-nfft-btn">256</button>
+          <button id="cmp_btn_nfft_512" type="button" class="cmp-nfft-btn active">512</button>
+        </span>
+        <label class="cmp-pill" id="cmp_lbl_formants"><input type="checkbox" id="cmp_chk_formants"> Formants</label>
+        <label class="cmp-pill active" id="cmp_lbl_text"><input type="checkbox" id="cmp_chk_text" checked> Text</label>
+        """
 
     css = """
     <style>
       body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 8px; background: #0f172a; }
       .cmp-card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px; }
-      .cmp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+      .cmp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+      .cmp-toolbar-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-bottom: 10px; padding: 6px 10px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px; }
       .cmp-btn { padding: 6px 14px; border-radius: 7px; border: none; color: #fff; font-weight: 700; font-size: 13px; cursor: pointer; }
       .btn-model { background: #1E8494; }
       .btn-mine { background: #EA580C; }
       .btn-stop { background: #475569; }
-      .cmp-track-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin-bottom: 10px; background: #f8fafc; }
+      .cmp-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; border: 1px solid #cbd5e1; background: #ffffff; color: #475569; font-size: 11.5px; font-weight: 600; cursor: pointer; user-select: none; }
+      .cmp-pill input { display: none; }
+      .cmp-pill.active { background: #e0f2fe; border-color: #0284c7; color: #0369a1; }
+      .cmp-nfft-group { display: none; align-items: center; gap: 3px; padding: 2px 6px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 999px; font-size: 11px; font-weight: 600; color: #475569; }
+      .cmp-nfft-group.visible { display: inline-flex; }
+      .cmp-nfft-btn { padding: 2px 6px; border-radius: 999px; border: none; background: transparent; color: #475569; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .cmp-nfft-btn.active { background: #0e7490; color: #ffffff; }
+      .cmp-scale-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; padding: 3px 8px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; }
+      .cmp-mini-slider { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; color: #334155; }
+      .cmp-mini-slider input { width: 82px; accent-color: #0e7490; cursor: pointer; }
+      .cmp-mini-val { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; color: #0e7490; font-size: 10.5px; }
+      .cmp-mini-btn { padding: 2px 7px; border-radius: 5px; border: 1px solid #94a3b8; background: #f8fafc; color: #0f172a; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .cmp-stage { width: 100%; overflow-x: auto; }
+      .cmp-track-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin-bottom: 10px; background: #f8fafc; overflow-x: auto; }
       .cmp-track-hdr { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
       .cmp-pair-hdr { font-size: 11px; font-weight: 700; color: #64748b; margin-bottom: 4px; }
       .cmp-sub-track { margin-bottom: 6px; }
@@ -2279,9 +2452,30 @@ def build_comparison_html(
         <button id="btn_stop_both" class="cmp-btn btn-stop">⏹ Stop</button>
         <span style="font-size:12px;color:#475569;margin-left:auto;">Click anywhere on a curve to jump &amp; play</span>
       </div>
+      <div class="cmp-toolbar-sub">
+        {sono_toggles_html}
+        <div class="cmp-scale-group">
+          <label class="cmp-mini-slider" title="Horizontal Zoom">
+            <span>X</span>
+            <input id="cmp_xscale" type="range" min="0.4" max="3.0" step="0.05" value="1.0"/>
+            <span id="cmp_xscale_val" class="cmp-mini-val">1.00x</span>
+          </label>
+          <button id="cmp_autofit_btn" type="button" class="cmp-mini-btn">Auto Fit</button>
+          <label class="cmp-mini-slider" title="Pitch Vertical Scale">
+            <span>Pitch Y</span>
+            <input id="cmp_pyscale" type="range" min="0.3" max="3.0" step="0.1" value="1.0"/>
+            <span id="cmp_pyscale_val" class="cmp-mini-val">1.0x</span>
+          </label>
+          <label class="cmp-mini-slider" title="Wave Vertical Scale">
+            <span>Wave Y</span>
+            <input id="cmp_wyscale" type="range" min="0.2" max="3.0" step="0.1" value="1.0"/>
+            <span id="cmp_wyscale_val" class="cmp-mini-val">1.0x</span>
+          </label>
+        </div>
+      </div>
       <audio id="aud_model" preload="metadata" src="data:audio/wav;base64,{m_b64}"></audio>
       <audio id="aud_mine" preload="metadata" src="data:audio/wav;base64,{u_b64}"></audio>
-      {tracks_html}
+      <div id="cmp_stage" class="cmp-stage">{tracks_html}</div>
     </div>
     <script>
     (() => {{
@@ -2289,13 +2483,129 @@ def build_comparison_html(
       const audU = document.getElementById("aud_mine");
       const linesM = {json.dumps(m_js_all)};
       const linesU = {json.dumps(u_js_all)};
+      const allLines = linesM.concat(linesU);
+      const svgs = Array.from(document.querySelectorAll("svg.cmp-svg"));
+
+      const xScaleEl = document.getElementById("cmp_xscale");
+      const xScaleValEl = document.getElementById("cmp_xscale_val");
+      const autoFitBtn = document.getElementById("cmp_autofit_btn");
+      const pyScaleEl = document.getElementById("cmp_pyscale");
+      const pyScaleValEl = document.getElementById("cmp_pyscale_val");
+      const wyScaleEl = document.getElementById("cmp_wyscale");
+      const wyScaleValEl = document.getElementById("cmp_wyscale_val");
+
+      const chkPitch = document.getElementById("cmp_chk_pitch");
+      const chkWave = document.getElementById("cmp_chk_wave");
+      const chkSono = document.getElementById("cmp_chk_sono");
+      const chkFormants = document.getElementById("cmp_chk_formants");
+      const chkText = document.getElementById("cmp_chk_text");
+      const nfftGroup = document.getElementById("cmp_nfft_group");
+      const btnNfft256 = document.getElementById("cmp_btn_nfft_256");
+      const btnNfft512 = document.getElementById("cmp_btn_nfft_512");
+      let currentNfft = "512";
 
       function stopAll() {{ audM.pause(); audU.pause(); }}
       document.getElementById("btn_play_model").onclick = () => {{ stopAll(); audM.currentTime = 0; audM.play(); }};
       document.getElementById("btn_play_mine").onclick = () => {{ stopAll(); audU.currentTime = 0; audU.play(); }};
       document.getElementById("btn_stop_both").onclick = stopAll;
 
-      document.querySelectorAll("svg[id^='cmp_']").forEach(svg => {{
+      function applyXScale(val) {{
+        const c = Math.max(0.4, Math.min(3.0, val));
+        if (xScaleEl) xScaleEl.value = c.toFixed(2);
+        if (xScaleValEl) xScaleValEl.textContent = `${{c.toFixed(2)}}x`;
+        const pct = `${{Math.round(c * 100)}}%`;
+        svgs.forEach(s => {{ s.style.width = pct; s.style.minWidth = pct; }});
+      }}
+
+      function applyVerticalScales() {{
+        const py = parseFloat(pyScaleEl ? pyScaleEl.value : "1.0") || 1.0;
+        const wy = parseFloat(wyScaleEl ? wyScaleEl.value : "1.0") || 1.0;
+        if (pyScaleValEl) pyScaleValEl.textContent = `${{py.toFixed(1)}}x`;
+        if (wyScaleValEl) wyScaleValEl.textContent = `${{wy.toFixed(1)}}x`;
+
+        allLines.forEach(ln => {{
+          if (!ln.grp_id) return;
+          const pGrp = document.getElementById(ln.grp_id);
+          if (pGrp) {{
+            const yf = ln.y_floor;
+            pGrp.setAttribute("transform", `translate(0, ${{yf}}) scale(1, ${{py}}) translate(0, ${{-yf}})`);
+          }}
+          if (ln.wave) {{
+            const xs = ln.wave.xs, ps = ln.wave.p, as = ln.wave.a;
+            const yf = ln.y_floor, yspan = ln.y_span * py, wamp = ln.base_wave_amp * wy, yflat = ln.y_flat;
+            const partsMod = new Array(xs.length);
+            const partsFlat = new Array(xs.length);
+            for (let k = 0; k < xs.length; k++) {{
+              const ym = (yf - yspan * ps[k]) - wamp * as[k];
+              const yfl = yflat - wamp * as[k];
+              partsMod[k] = `${{k === 0 ? "M" : "L"}}${{xs[k]}},${{ym.toFixed(1)}}`;
+              partsFlat[k] = `${{k === 0 ? "M" : "L"}}${{xs[k]}},${{yfl.toFixed(1)}}`;
+            }}
+            const modPath = document.getElementById(ln.wmod_id);
+            const flatPath = document.getElementById(ln.wflat_id);
+            if (modPath) modPath.setAttribute("d", partsMod.join(" "));
+            if (flatPath) flatPath.setAttribute("d", partsFlat.join(" "));
+          }}
+        }});
+      }}
+
+      function applyLayerVisibility() {{
+        if (!chkPitch) return;
+        const pairs = [
+          [chkPitch, document.getElementById("cmp_lbl_pitch")],
+          [chkWave, document.getElementById("cmp_lbl_wave")],
+          [chkSono, document.getElementById("cmp_lbl_sono")],
+          [chkFormants, document.getElementById("cmp_lbl_formants")],
+          [chkText, document.getElementById("cmp_lbl_text")],
+        ];
+        pairs.forEach(([c, l]) => {{ if (c && l) l.classList.toggle("active", c.checked); }});
+
+        const pOn = chkPitch.checked;
+        const wOn = chkWave.checked;
+        const sOn = chkSono.checked;
+        const fOn = chkFormants.checked;
+        const tOn = chkText.checked;
+
+        document.querySelectorAll(".cmp-sonogram-layer").forEach(el => {{
+          const n = el.getAttribute("data-nfft") || "512";
+          el.style.display = (sOn && n === currentNfft) ? "inline" : "none";
+        }});
+        if (nfftGroup) nfftGroup.classList.toggle("visible", sOn);
+        if (btnNfft256 && btnNfft512) {{
+          btnNfft256.classList.toggle("active", currentNfft === "256");
+          btnNfft512.classList.toggle("active", currentNfft === "512");
+        }}
+        document.querySelectorAll(".cmp-formant-layer").forEach(el => {{
+          el.style.display = fOn ? "inline" : "none";
+        }});
+        document.querySelectorAll(".cmp-sono-ref-layer").forEach(el => {{
+          el.style.display = (sOn || fOn) ? "inline" : "none";
+        }});
+        document.querySelectorAll(".cmp-pitch-curve-layer, .cmp-pitch-ref-layer").forEach(el => {{
+          el.style.display = pOn ? "inline" : "none";
+        }});
+        document.querySelectorAll(".cmp-wave-mod-layer").forEach(el => {{
+          el.style.display = (wOn && pOn) ? "inline" : "none";
+        }});
+        document.querySelectorAll(".cmp-wave-flat-layer").forEach(el => {{
+          el.style.display = (wOn && !pOn) ? "inline" : "none";
+        }});
+        document.querySelectorAll(".cmp-text-layer").forEach(el => {{
+          el.style.display = tOn ? "inline" : "none";
+        }});
+      }}
+
+      if (xScaleEl) xScaleEl.addEventListener("input", () => applyXScale(parseFloat(xScaleEl.value || "1.0")));
+      if (autoFitBtn) autoFitBtn.addEventListener("click", () => applyXScale(1.0));
+      if (pyScaleEl) pyScaleEl.addEventListener("input", applyVerticalScales);
+      if (wyScaleEl) wyScaleEl.addEventListener("input", applyVerticalScales);
+      [chkPitch, chkWave, chkSono, chkFormants, chkText].forEach(el => {{
+        if (el) el.addEventListener("change", applyLayerVisibility);
+      }});
+      if (btnNfft256) btnNfft256.addEventListener("click", () => {{ currentNfft = "256"; applyLayerVisibility(); }});
+      if (btnNfft512) btnNfft512.addEventListener("click", () => {{ currentNfft = "512"; applyLayerVisibility(); }});
+
+      svgs.forEach(svg => {{
         const isModelOnly = svg.id.startsWith("cmp_m");
         const isOverlay = svg.id === "cmp_ov_svg";
         const targetAud = isModelOnly || isOverlay ? audM : audU;
@@ -2317,6 +2627,10 @@ def build_comparison_html(
           }}
         }});
       }});
+
+      applyXScale(1.0);
+      applyVerticalScales();
+      applyLayerVisibility();
     }})();
     </script>
     """
