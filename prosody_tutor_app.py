@@ -630,8 +630,9 @@ def _split_words_by_explicit_newlines(
     flat_words: list[dict],
     source_text: str,
 ) -> list[list[dict]]:
-    """Split flattened aligned words into line groups following explicit '\\n' in source_text."""
-    raw_lines = [ln.strip() for ln in source_text.splitlines() if ln.strip()]
+    """Split flattened aligned words into line groups following explicit '\\n' or real newlines in source_text."""
+    normalized = source_text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    raw_lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
     if len(raw_lines) <= 1:
         return [flat_words] if flat_words else []
 
@@ -669,19 +670,10 @@ def regroup_lines_smart(
     if not flat_words:
         return aligned_lines
 
-    if source_text and "\n" in source_text.strip():
+    if source_text and ("\n" in source_text or "\\n" in source_text):
         explicit_blocks = _split_words_by_explicit_newlines(flat_words, source_text)
-        result: list[list[dict]] = []
-        for block in explicit_blocks:
-            result.extend(
-                _regroup_single_block(
-                    block,
-                    max_words_per_line=max_words_per_line,
-                    max_line_sec=max_line_sec,
-                    pause_gap_sec=pause_gap_sec,
-                )
-            )
-        return result
+        if len(explicit_blocks) > 1:
+            return explicit_blocks
 
     return _regroup_single_block(
         flat_words,
@@ -2252,6 +2244,25 @@ def main() -> None:
         n_lines = max(1, len(regrouped_lines))
         est_h = min(int(max(680, 260 * n_lines + 240)), 780)
         st.iframe(preview_html, height=est_h)
+
+        # Lightweight line-break editor (updates preview, Snapshot JSON, and Handout HTML with zero API calls)
+        current_lines_text = "\n".join(
+            " ".join(str(w.get("word", "")).strip() for w in lw if w.get("word"))
+            for lw in regrouped_lines
+            if lw
+        )
+        with st.expander("✂️ Edit Line Breaks (Enter to split / Backspace to join)", expanded=False):
+            edited_lines_text = st.text_area(
+                "One line per row in the preview",
+                value=current_lines_text,
+                height=max(120, min(360, 26 * n_lines + 40)),
+                key=f"edit_lines_{active_key}",
+                help="Press Enter to add a line break, or Backspace to join lines. Word timing and curves stay intact.",
+            )
+            if st.button("Apply Line Breaks", use_container_width=True, key=f"btn_apply_lines_{active_key}"):
+                active["text"] = edited_lines_text.strip()
+                st.toast("Line breaks updated!")
+                st.rerun()
 
         snap_bytes = build_snapshot_json_bytes(
             active_entry=active,
