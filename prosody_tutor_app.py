@@ -2071,11 +2071,23 @@ def main() -> None:
     else:
         col_audio, col_sub = st.columns([2.0, 2.0])
         with col_audio:
-            uploaded_audio = st.file_uploader(
-                "音声ファイルをドロップ / 選択",
-                type=["wav", "mp3", "m4a", "ogg", "flac"],
-                key="tutor_audio_upload",
+            audio_source_mode = st.radio(
+                "音声ソース",
+                options=["アップロード", "マイク録音"],
+                horizontal=True,
+                key="tutor_audio_source_mode",
             )
+            if audio_source_mode == "アップロード":
+                uploaded_audio = st.file_uploader(
+                    "音声ファイルをドロップ / 選択",
+                    type=["wav", "mp3", "m4a", "ogg", "flac"],
+                    key="tutor_audio_upload",
+                )
+            else:
+                uploaded_audio = st.audio_input(
+                    "マイクで録音（停止後にそのまま解析可能）",
+                    key="tutor_audio_record",
+                )
             audio_sub_mode = st.radio(
                 "テキスト取得方法",
                 options=["2-1. テキスト入力", "2-2. 音声から Whisper"],
@@ -2098,7 +2110,7 @@ def main() -> None:
                 )
                 if st.button("Whisper で文字起こし", use_container_width=True, key="btn_whisper_transcribe"):
                     if not uploaded_audio:
-                        st.warning("先に音声ファイルをドロップまたは選択してください。")
+                        st.warning("先に音声ファイルをアップロードするか、マイクで録音してください。")
                     else:
                         try:
                             with st.spinner("WAV 変換と Whisper 文字起こし中..."):
@@ -2127,30 +2139,35 @@ def main() -> None:
         if st.button("音声とテキストで解析", type="primary", use_container_width=True, key="btn_analyze_upload"):
             txt = sample_text.strip()
             if not uploaded_audio:
-                st.warning("先に音声ファイルをドロップまたは選択してください。")
+                st.warning("先に音声ファイルをアップロードするか、マイクで録音してください。")
             elif not txt:
                 st.warning("英文テキストを入力するか、Whisper で文字起こししてください。")
             else:
                 up_bytes = uploaded_audio.getvalue()
                 up_hash = hashlib.sha256(up_bytes).hexdigest()[:12]
+                src_label = (
+                    f"Uploaded ({uploaded_audio.name})"
+                    if audio_source_mode == "アップロード"
+                    else f"Recorded ({uploaded_audio.name or 'mic.wav'})"
+                )
                 key_hash = hashlib.sha256(f"up|{txt}|{ipa_accent}|{context_hint}|{up_hash}".encode()).hexdigest()[:16]
                 if key_hash not in st.session_state["tutor_cache"]:
                     try:
                         with st.spinner(f"Gemini ({GEMINI_MODEL_ID}) で強勢・IPA を解析中..."):
                             plan, gem_meta = analyze_prosody_and_ipa(txt, ipa_accent, context_hint, byok_g)
                         _record_daily_gemini_usage(gem_meta["usd"], gem_meta["input_tokens"], gem_meta["output_tokens"])
-                        with st.spinner("アップロード音声を WAV 変換中..."):
+                        with st.spinner("音声を WAV 変換中..."):
                             raw_wav = uploaded_audio_to_wav_bytes(uploaded_audio)
                         st.session_state["tutor_cache"][key_hash] = {
                             "text": txt,
                             "accent": ipa_accent,
-                            "voice_label": f"Uploaded ({uploaded_audio.name})",
+                            "voice_label": src_label,
                             "plan": plan,
                             "raw_wav": raw_wav,
                         }
                         st.session_state["last_gemini_usage"] = {**gem_meta, "cached": False}
                     except Exception as err:
-                        st.error(f"アップロード解析エラー: {err}")
+                        st.error(f"音声解析エラー: {err}")
                         st.stop()
                 else:
                     st.session_state["last_gemini_usage"] = {
@@ -2220,7 +2237,7 @@ def main() -> None:
         use_container_width=True,
         key="btn_dl_clip_wav",
     )
-
+    
     s1, s2, s3 = st.columns(3)
     font_px = s1.slider(
         "文字サイズ",
