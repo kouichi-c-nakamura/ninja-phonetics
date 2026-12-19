@@ -819,6 +819,7 @@ def build_svg_prosody_html(
     default_pitch_y_scale: float = 1.0,
     default_wave_y_scale: float = 1.5,
     font_px: int = 24,
+    sonogram_nfft: int = 512,
     ninja_sequence: list[float] | None = None,
     standalone_page: bool = False,
 ) -> str:
@@ -937,6 +938,7 @@ def build_svg_prosody_html(
             t_start=t_start,
             t_end=t_end,
             max_freq_hz=5000.0,
+            nfft=sonogram_nfft,
         )
         if sono_b64:
             svg_parts.append(
@@ -1879,6 +1881,7 @@ def main() -> None:
     st.session_state.setdefault("tutor_font_px", 24)
     st.session_state.setdefault("tutor_max_words_line", 14)
     st.session_state.setdefault("tutor_max_line_sec", 4.2)
+    st.session_state.setdefault("tutor_sono_nfft", 512)
     st.session_state.setdefault("last_gemini_usage", {
         "model": GEMINI_MODEL_ID,
         "input_tokens": 0,
@@ -2179,12 +2182,7 @@ def main() -> None:
         label="✂️ 選択区間 WAV をダウンロード",
         data=window_wav,
         file_name=f"prosody_clip_{st.session_state['tutor_active_key']}.wav",
-        mime="audio/wav",
-        use_container_width=True,
-        key="btn_dl_clip_wav",
-    )
-
-    s1, s2, s3 = st.columns(3)
+    s1, s2, s3, s4 = st.columns(4)
     font_px = s1.slider(
         "文字サイズ",
         min_value=14,
@@ -2205,6 +2203,11 @@ def main() -> None:
         max_value=8.0,
         step=0.2,
         key="tutor_max_line_sec",
+    )
+    sonogram_nfft = s4.select_slider(
+        "Sonogram NFFT（小=フォルマント帯 / 大=倍音縞）",
+        options=[128, 256, 512, 1024],
+        key="tutor_sono_nfft",
     )
 
     plan = active["plan"]
@@ -2238,6 +2241,7 @@ def main() -> None:
             intent_note=plan.get("intent_note", ""),
             key_ipa=plan.get("key_ipa", []),
             font_px=font_px,
+            sonogram_nfft=sonogram_nfft,
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=False,
         )
@@ -2303,6 +2307,7 @@ def main() -> None:
             intent_note=plan.get("intent_note", ""),
             key_ipa=plan.get("key_ipa", []),
             font_px=font_px,
+            sonogram_nfft=sonogram_nfft,
             ninja_sequence=FIXED_NINJA_SEQUENCE,
             standalone_page=True,
         )

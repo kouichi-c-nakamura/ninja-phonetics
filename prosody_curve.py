@@ -734,36 +734,37 @@ def extract_sonogram_slice_png_b64(
     t_end: float,
     max_freq_hz: float = 5000.0,
     nfft: int = 512,
-    noverlap: int = 384,
 ) -> str:
-    """
-    Generate a grayscale spectrogram (sonogram) PNG encoded as base64
-    for the time window [t_start, t_end].
-    Designed to sit behind SVG pitch curves with preserveAspectRatio="none".
-    """
-    if sample_times.size < 32 or norm_samples.size < 32:
-        return ""
+    """Render a grayscale spectrogram slice as a base64 PNG string."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
     mask = (sample_times >= t_start) & (sample_times <= t_end)
-    seg = norm_samples[mask]
-    if seg.size < nfft:
+    if np.sum(mask) < 64:
         return ""
 
-    dt = float(np.median(np.diff(sample_times)))
-    if dt <= 0:
+    t_seg = sample_times[mask]
+    seg = norm_samples[mask]
+    dt = float(np.median(np.diff(t_seg))) if len(t_seg) > 1 else 0.0
+    if dt <= 0.0:
         return ""
     fs = 1.0 / dt
 
-    fig = plt.figure(figsize=(6.0, 1.5), dpi=100)
+    nfft_val = max(64, int(nfft))
+    if len(seg) < nfft_val:
+        return ""
+    noverlap_val = min(nfft_val - 1, int(round(nfft_val * 0.75)))
+
+    fig = plt.figure(figsize=(6.0, 1.6), dpi=100)
     ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
     ax.axis("off")
-
     try:
         ax.specgram(
             seg,
-            NFFT=nfft,
+            NFFT=nfft_val,
             Fs=fs,
-            noverlap=min(noverlap, nfft - 1),
+            noverlap=noverlap_val,
             cmap="gray_r",
             vmin=-85.0,
             vmax=-20.0,
@@ -773,7 +774,11 @@ def extract_sonogram_slice_png_b64(
 
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=100, pad_inches=0.0, transparent=False)
-        return base64.b64encode(buf.getvalue()).decode("ascii") if "base64" in globals() else __import__("base64").b64encode(buf.getvalue()).decode("ascii")
+        return (
+            base64.b64encode(buf.getvalue()).decode("ascii")
+            if "base64" in globals()
+            else __import__("base64").b64encode(buf.getvalue()).decode("ascii")
+        )
     finally:
         plt.close(fig)
 
