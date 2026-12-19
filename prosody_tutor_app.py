@@ -1919,6 +1919,7 @@ def _build_single_track_svg_panel(
     """Build a compact stacked SVG track for Model or My Voice in comparison mode."""
     snapped_lines = refine_word_boundaries_by_energy(aligned_lines, prosody)
     valid_lines = [lw for lw in snapped_lines if lw]
+    n_lines = max(1, len(valid_lines))
     p_times = np.asarray(prosody["times"], dtype=float)
     p_norm = np.asarray(prosody["norm_pitch"], dtype=float)
     p_voiced = np.asarray(prosody.get("voiced_mask", np.ones_like(p_times, dtype=bool)), dtype=bool)
@@ -1926,6 +1927,101 @@ def _build_single_track_svg_panel(
     s_amps = np.asarray(prosody["norm_samples"], dtype=float)
     hz_lo, hz_mid, hz_hi = prosody.get("hz_bounds", (75.0, 150.0, 300.0))
     norm_mid = float(prosody.get("norm_mid", 0.5))
+
+    line_spans = []
+    for lw in valid_lines:
+        t0 = max(0.0, float(lw[0]["start"]) - 0.05)
+        t1 = float(lw[-1]["end"]) + 0.06
+        line_spans.append((t0, t1, max(0.2, t1 - t0)))
+    max_dur = max((sp[2] for sp in line_spans), default=1.0)
+
+    base_plot_w = 1080.0
+    left_m = 68.0
+    right_m = 20.0
+    vb_w = int(round(left_m + base_plot_w + right_m))
+    px_per_sec = base_plot_w / max(max_dur, 0.5)
+
+    y_span = 115.0
+    base_wave_amp = 40.0
+    row_h = y_span + font_px + 34.0
+    top_pad = 22.0
+    vb_h = int(round(top_pad + row_h * n_lines + 10.0))
+
+    svg_parts: list[str] = [
+        f'<text x="12" y="14" font-size="11.5" font-weight="700" fill="{curve_color}">{_svg_escape(label_text)}</text>'
+    ]
+    js_lines: list[dict] = []
+
+    for l_idx, (line_words, (t_start, t_end, _)) in enumerate(zip(valid_lines, line_spans)):
+        y_base = top_pad + l_idx * row_h
+        y_floor = y_base + y_span + 6.0
+        y_top = y_floor - y_span
+        y_mid = y_floor - y_span * norm_mid
+        x0 = left_m
+        x1 = left_m + (t_end - t_start) * px_per_sec
+
+        svg_parts.append(
+            f'<text x="16" y="{y_mid:.1f}" font-size="10.5" font-weight="700" fill="#475569" dominant-baseline="middle">{l_idx + 1}</text>'
+            f'<line x1="{x0:.1f}" y1="{y_top:.1f}" x2="{x1:.1f}" y2="{y_top:.1f}" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,3"/>'
+            f'<line x1="{x0:.1f}" y1="{y_mid:.1f}" x2="{x1:.1f}" y2="{y_mid:.1f}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4,4"/>'
+            f'<line x1="{x0:.1f}" y1="{y_floor:.1f}" x2="{x1:.1f}" y2="{y_floor:.1f}" stroke="#CBD5E1" stroke-width="1"/>'
+            f'<text x="{x0 - 6:.1f}" y="{y_top:.1f}" font-size="9" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_hi:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_mid:.1f}" font-size="9.5" font-weight="700" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_mid:.0f}Hz</text>'
+            f'<text x="{x0 - 6:.1f}" y="{y_floor:.1f}" font-size="9" fill="{curve_color}" text-anchor="end" dominant-baseline="middle">{hz_lo:.0f}Hz</text>'
+        )
+
+        w_mask = (s_times >= t_start) & (s_times <= t_end)
+        if np.sum(w_mask) > 10:
+            wt = s_times[w_mask]
+            wa = s_amps[w_mask]
+            step = max(1, len(wt) // 2500)
+            wt_s = wt[::step]
+            wa_s = wa[::step]
+            p_at_w = np.interp(wt_s, p_times, p_norm)
+            wx_s = left_m + (wt_s - t_start) * px_per_sec
+            wy_s = (y_floor - y_span * p_at_w) - base_wave_amp * wa_s
+            d_w = " ".join(f"{'M' if k == 0 else 'L'}{wx_s[k]:.1f},{wy_s[k]:.1f}" for k in range(len(wx_s)))
+            svg_parts.append(
+                f'<path d="{d_w}" fill="none" stroke="{curve_color}" stroke-width="0.7" stroke-opacity="0.38"/>'
+            )
+
+        p_mask = (p_times >= t_start) & (p_times <= t_end)
+        if np.sum(p_mask) > 2:
+            pt_s = p_times[p_mask]
+            px_s = left_m + (pt_s - t_start) * px_per_sec
+            py_s = y_floor - y_span * p_norm[p_mask]
+            pv_s = p_voiced[p_mask]
+            for k in range(len(pt_s) - 1):
+                dash = "" if (pv_s[k] and pv_s[k + 1]) else ' stroke-dasharray="3,3" stroke-opacity="0.45"'
+                svg_parts.append(
+                    f'<line x1="{px_s[k]:.1f}" y1="{py_s[k]:.1f}" x2="{px_s[k+1]:.1f}" y2="{py_s[k+1]:.1f}" '
+                    f'stroke="{curve_color}" stroke-width="2.1" stroke-linecap="round"{dash}/>'
+                )
+            js_lines.append({
+                "idx": l_idx,
+                "t0": float(t_start),
+                "t1": float(t_end),
+                "x0": round(float(x0), 2),
+                "x1": round(float(x1), 2),
+                "y_top": round(float(y_top), 2),
+                "y_floor": round(float(y_floor), 2),
+            })
+
+        for w_item in line_words:
+            wx_mid = left_m + (0.5 * (float(w_item["start"]) + float(w_item["end"])) - t_start) * px_per_sec
+            svg_parts.append(
+                f'<text x="{wx_mid:.1f}" y="{y_floor + font_px + 2:.1f}" font-size="{font_px * 0.72:.1f}" '
+                f'font-weight="600" fill="#1E293B" text-anchor="middle">{_svg_escape(w_item.get("word", ""))}</text>'
+            )
+
+    svg_html = (
+        f'<svg id="{prefix}_svg" viewBox="0 0 {vb_w} {vb_h}" '
+        f'style="width:100%;height:auto;display:block;background:#FFFFFF;border-radius:6px;cursor:pointer;">'
+        + "".join(svg_parts)
+        + "</svg>"
+    )
+    return svg_html, js_lines
+
 
 def _compute_line_pitch_correlation(
     model_line: list[dict],
